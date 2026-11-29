@@ -10,7 +10,7 @@ Collected research from four scout runs against the `research/cloudflared/` refe
 | [h2origins.md](h2origins.md) | HTTP/2 edge transport, origin handlers, credentials, reconnect |
 | [edge-protocol-digest.md](edge-protocol-digest.md) | Consolidated historical edge-protocol notes |
 
-These briefs describe the reference checkout at the recorded revision, not the current Rust implementation. Current workspace paths, runtime contracts, and validation/live-test instructions are in the [root README](../README.md).
+These briefs describe the reference checkout at the recorded revision, not the current Rust implementation. Usage is documented in the [root README](../README.md); validation and live tests in [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## Summaries
 

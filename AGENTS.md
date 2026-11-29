@@ -22,7 +22,7 @@ The `research/cloudflared/` checkout is the behavioral and protocol reference. T
 
 # Validation
 
-Use `nix flake check -L` as the normal validation wrapper (CI runs the same command). It supplies the toolchain/native dependencies and runs secret hygiene, the four checks below, and a default-feature workspace check. For local iteration, use `nix develop` or `nix develop -c <command>`. Testing and opt-in live-test instructions are consolidated in [README.md](README.md).
+Use `nix flake check -L` as the normal validation wrapper (CI runs the same command). It supplies the toolchain/native dependencies and runs secret hygiene, the four checks below, and a default-feature workspace check. For local iteration, use `nix develop` or `nix develop -c <command>`. Testing and opt-in live-test instructions are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 For every Rust code change, run:
 

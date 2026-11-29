@@ -1,113 +1,142 @@
-# LibCFD
+# libcfd
 
-A Rust port of [cloudflared](https://github.com/cloudflare/cloudflared) (the Cloudflare Tunnel client), as a **library**, not a CLI or daemon. Consumers connect tunnels to the edge and supply origin handlers without spawning a separate tunnel-client process.
+[![crates.io](https://img.shields.io/crates/v/libcfd.svg)](https://crates.io/crates/libcfd)
+[![docs.rs](https://img.shields.io/docsrs/libcfd)](https://docs.rs/libcfd)
+[![license](https://img.shields.io/crates/l/libcfd.svg)](LICENSE)
 
-## Status and workspace
+A Cloudflare Tunnel client as a Rust library.
 
-Version 0.3.0 supports quick and named tunnels, QUIC and HTTP/2 edge transports, edge discovery, retries and reconnection, HTTP/WebSocket/TCP origins, and an optional HTTP-only axum adapter. Public types are runtime-neutral, public futures are `Send`, and errors use `thiserror`.
+libcfd connects to the Cloudflare edge and serves tunnel traffic through handlers in your own process, so you don't need to run `cloudflared` alongside your application.
 
-- [`crates/libcfd`](crates/libcfd): public tunnel, edge, and origin APIs; examples and consumer/live tests.
-- [`crates/libcfd-rpc`](crates/libcfd-rpc): Cap'n Proto schemas, wire handling, registration RPC, and wire/exchange tests. Only this crate depends on Cap'n Proto crates; it does not use `capnp-rpc`.
+- Quick tunnels (`*.trycloudflare.com`) and named tunnels (credentials file or connector token)
+- QUIC and HTTP/2 edge transports, with automatic fallback
+- HTTP, WebSocket and TCP origins
+- Reconnection with exponential backoff and graceful shutdown
+- Optional [axum](https://crates.io/crates/axum) integration
 
-Use matching crate versions (the RPC crate is normally reached through `libcfd`):
+## Installation
 
 ```toml
 [dependencies]
-libcfd = "0.3.0"
-# Only for direct low-level RPC consumers:
-libcfd-rpc = "0.3.0"
+libcfd = "0.3"
+http = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 ```
 
-## Features
+libcfd runs on [Tokio](https://tokio.rs). Your application must provide a Tokio runtime with I/O and time enabled. Request and response types come from the [`http`](https://crates.io/crates/http) crate.
 
-Defaults are `quick-tunnel`, `named-tunnel`, `quic-edge`, and `h2-edge`. Use `--no-default-features` to select a smaller surface; `axum-origin` and `quic-edge-quiche` are opt-in.
+## Quick start
 
-| Feature | Provides |
+Expose an HTTP handler on a temporary public URL:
+
+```rust,no_run
+use libcfd::{
+    Body, HttpOrigin, HttpResponder, QuickTunnelOptions, Request, Response, RunOptions,
+    create_quick_tunnel, run_quick_tunnel,
+};
+
+struct Hello;
+
+impl HttpOrigin for Hello {
+    fn handle(&self, _request: Request, respond: HttpResponder) {
+        respond.send(Response::new(
+            http::StatusCode::OK,
+            http::HeaderMap::new(),
+            Body::from_bytes(b"hello from libcfd".to_vec()),
+        ));
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), libcfd::Error> {
+    let tunnel = create_quick_tunnel(&QuickTunnelOptions::default()).await?;
+    println!("listening on {}", tunnel.url());
+
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    run_quick_tunnel(tunnel, Hello, shutdown, &RunOptions::default()).await
+}
+```
+
+For named tunnels, WebSocket/TCP origins or transport selection, use `EdgeConnector`:
+
+```rust,ignore
+use libcfd::{EdgeConnector, EdgeOptions, NamedTunnel, Origin, Tunnel};
+
+let tunnel = NamedTunnel::from_credentials_file("credentials.json")?;
+let origin = Origin::http(MyHttp).with_websocket(MyWebSocket).with_tcp(MyTcp);
+
+EdgeConnector::new(EdgeOptions::default())
+    .run(Tunnel::named(tunnel), origin, shutdown)
+    .await?;
+```
+
+More complete programs are in [`crates/libcfd/examples`](crates/libcfd/examples):
+
+| Example | Description |
 |---|---|
-| `quick-tunnel` | Quick tunnel API client and `QuickTunnel` |
-| `named-tunnel` | `NamedTunnel`, credentials-file loading, and connector-token parsing |
-| `quic-edge` | Enables `quic-edge-quinn` (quinn with rustls/ring) |
-| `quic-edge-quinn` | Direct selection of the quinn backend |
-| `quic-edge-quiche` | quiche with BoringSSL; takes precedence over quinn |
-| `h2-edge` | HTTP/2 edge transport |
-| `axum-origin` | HTTP-only axum `Router` adapter |
-
-QUIC feature flags can coexist; only one backend is selected. Default builds use quinn; `--all-features` selects quiche, not both backends. `EdgeConnector` requires a tunnel feature and an edge transport. `Transport::Auto` is available only with QUIC and HTTP/2 enabled; QUIC-only runs do not fall back to HTTP/2.
-
-## Origin and runtime contracts
-
-`HttpOrigin::handle` and `StreamOrigin::connect` are intentionally synchronous dispatch methods. Respond immediately or transfer the owned, single-use responder to work scheduled by the consumer; do not block waiting for origin I/O. HTTP responds with `Response`, WebSocket with a `WebSocketConnection` (101 handshake plus raw bidirectional stream), and TCP with a `Stream` alone (the transport sends the acknowledgement). Dropping a responder without responding reports a missing-response error. Bodies and streams use `futures_io` traits and require `Send`; handlers are `Send + Sync`.
-
-Runtime-neutral types do **not** mean executor-independent network execution: quick-tunnel creation and edge runs require an active Tokio runtime with I/O and time enabled. The library uses Tokio sockets, timers, and internal tasks; it does not create a runtime for callers. Consumers own scheduling of their asynchronous origin work. The optional `AxumOrigin` adapter schedules router work with `tokio::spawn`. Examples use `#[tokio::main]`. Diagnostics use `tracing`; the library never installs a global subscriber.
-
-The typed RPC `TunnelClient` facade and lower-level `libcfd_rpc::RpcClient::call` return `Send` futures. Version 0.3.0 tightens `call` to require `Send` fill/decode callbacks and decoded output; non-`Send` calls accepted by 0.2.0 no longer compile.
-
-Discovery and connection establishment are interruptible. Once connected, a shutdown signal retains ownership through transport unregister/drain/close attempts, with grace-period timeouts for those phases. Remaining library-owned request/control tasks are aborted and joined; cancellation/drop aborts owned tasks and closes connections rather than detaching cleanup. This does not guarantee every request completes, impose an overall wall-clock shutdown bound, or stop consumer-scheduled origin work. Dropping the run future is not graceful shutdown.
-
-Credential types (`QuickTunnel`, `NamedTunnel`, `Tunnel`, and RPC `TunnelAuth`) redact registration secrets in `Debug`, retaining nonsecret metadata. Their raw fields and serialization still contain credentials; never serialize them into diagnostics or log tokens, private keys, or request authorization data.
-
-TLS trust differs by connection: the quick-tunnel HTTPS API uses bundled `webpki-roots`, not the OS store. Edge transports load the first readable PEM bundle from `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, or `/etc/ssl/cert.pem`, then append bundled Cloudflare origin roots and optional `ca_cert_pem`. With no readable system bundle, only bundled and supplied edge roots remain; there is no native platform trust-store API.
-
-## Examples
-
-Run from the workspace root inside `nix develop` (or prefix with `nix develop -c`). These commands use the network and serve until Ctrl-C:
+| `quick_tunnel` | Quick tunnel over QUIC |
+| `h2_tunnel` | Quick tunnel over HTTP/2 |
+| `origin_ws_tcp` | WebSocket and TCP echo origins |
+| `axum_tunnel` | Serve an axum `Router` (requires `axum-origin`) |
+| `named_tunnel` | Named tunnel from a credentials file or token |
 
 ```sh
 cargo run -p libcfd --example quick_tunnel
-cargo run -p libcfd --example h2_tunnel
-cargo run -p libcfd --example origin_ws_tcp
-cargo run -p libcfd --example axum_tunnel --features axum-origin
-cargo run -p libcfd --example named_tunnel -- /path/to/credentials.json
 ```
 
-The quick examples create a new tunnel each run; they do not use the live-test cache. `origin_ws_tcp` echoes raw streams (loopback TCP for WebSocket, an in-process stream pair for TCP). The axum adapter does not bridge WebSocket or TCP.
+## Writing origins
 
-The named example also accepts a dashboard connector token as its argument, but a credentials-file path avoids putting a token in shell history or process arguments. Its default file is `credentials.json`. For remotely-managed tunnels it collects routed hostnames from `EdgeOptions::on_remote_configuration`, polls them to verify the origin, and continues serving. It does not read `NAMED_TUNNEL_TOKEN` or the live-test cache.
+Origin handlers are synchronous and must not block. Each request comes with a single-use responder. Either respond right away, or move the responder into a task you spawn and respond from there:
 
-## Validation and testing
-
-Nix owns normal validation; [CI](.github/workflows/ci.yml) is a thin wrapper running the same command:
-
-```sh
-nix flake check -L
+```rust,ignore
+impl HttpOrigin for MyOrigin {
+    fn handle(&self, request: Request, respond: HttpResponder) {
+        tokio::spawn(async move {
+            let response = build_response(request).await;
+            respond.send(response);
+        });
+    }
+}
 ```
 
-The [flake](flake.nix) provides the Rust toolchain, Cap'n Proto compiler, and native QUIC build prerequisites. Its checks run secret hygiene and the four mandatory Cargo checks below, plus `cargo check --workspace --all-targets` for default features. Builds use offline Cargo after dependency provisioning; Nix may still fetch inputs/dependencies. The filtered validation source excludes research, hidden paths, live state, and build outputs. CI does not fetch the reference submodule or run live tests. This is not an exhaustive feature matrix: all-features exercises quiche; the extra default check compiles quinn.
+If a responder is dropped without sending anything, the request fails with an error. The `AxumOrigin` adapter already does this scheduling for you, but it supports HTTP only, not WebSocket or TCP.
 
-For local iteration, enter `nix develop` and run:
+## Feature flags
 
-```sh
-cargo fmt --all --check
-cargo check --workspace --all-targets --all-features
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
-```
+| Feature | Default | Description |
+|---|:---:|---|
+| `quick-tunnel` | ✓ | Quick tunnels via trycloudflare.com |
+| `named-tunnel` | ✓ | Named tunnels from credentials files or connector tokens |
+| `quic-edge` | ✓ | QUIC transport using quinn (pure Rust) |
+| `h2-edge` | ✓ | HTTP/2 transport |
+| `quic-edge-quiche` | | QUIC transport using quiche (BoringSSL); replaces quinn when enabled |
+| `axum-origin` | | `AxumOrigin` adapter for axum routers |
 
-`cargo test --workspace --all-features` runs offline unit, RPC wire/exchange, and external-consumer API tests (including compile-time `Send` checks). Ignored live-edge tests are compiled but not executed. Plain `cargo test` uses the default member `libcfd` and default features, not the entire workspace. No credentials or live-edge access are needed for the offline suite.
+Automatic QUIC-to-HTTP/2 fallback (`Transport::Auto`) requires both transports. The quiche backend needs cmake and libclang to build BoringSSL.
 
-### Opt-in live tests
+## Shutdown
 
-The integration target is `live` at [`crates/libcfd/tests/live/main.rs`](crates/libcfd/tests/live/main.rs); its live-edge cases are `#[ignore]` (helper unit tests remain offline). The removed scripts and `tests/README.md` are not entry points. Explicit examples below **use real networks and create/register tunnels**; never add `--ignored` to offline validation:
+The run futures take a shutdown future. When it resolves, libcfd unregisters from the edge, drains in-flight requests within `grace_period`, and closes its connections. Dropping the run future instead closes connections immediately without draining. Tasks you spawned for origin work are not cancelled.
 
-```sh
-# Default features: quinn HTTP/WebSocket and HTTP/2 HTTP tests.
-nix develop -c cargo test -p libcfd --test live quick:: -- --ignored --test-threads=1
-# Named suite: requires NAMED_TUNNEL_TOKEN already set securely in the environment.
-nix develop -c cargo test -p libcfd --test live named:: -- --ignored --test-threads=1
-# Only the quiche quick-tunnel HTTP test (quiche takes precedence over quinn).
-nix develop -c cargo test -p libcfd --test live --features quic-edge-quiche quick::live_quick_quic_quiche_serves_http -- --ignored --exact --test-threads=1
-```
+## Security
 
-Use filters deliberately: an unfiltered ignored run includes named tests. Quick tests need `quick-tunnel` plus the selected transport; named tests need `named-tunnel` plus the transport. WebSocket and TCP-route tests currently compile only for quinn. Named HTTP tests require a remotely-managed tunnel with routed ingress hostnames; WebSocket tests require a WebSocket-capable route; TCP-route tests require a `tcp://` ingress service exposed through WebSocket. Missing prerequisites fail rather than skip. `RUST_LOG` controls the live helpers' maximum tracing level (default `INFO`).
+- `Debug` output of tunnel credentials redacts secrets. Serialized credentials and raw fields still contain them, so keep them out of logs.
+- libcfd emits diagnostics through [`tracing`](https://crates.io/crates/tracing) and never installs a global subscriber.
+- Edge connections trust the system CA bundle (on Linux and other Unix-like systems), the bundled Cloudflare origin roots, and an optional extra CA from `EdgeOptions::ca_cert_pem`. Quick-tunnel creation uses the bundled `webpki-roots`.
 
-Live support reads only `NAMED_TUNNEL_TOKEN` for named credentials; it does not read `tests/state/named-token.txt` or accept a credentials-file environment variable. It normalizes the token into workspace-root `tests/state/named_tunnel.json` and reloads that file. Quick credentials are cached in `tests/state/quick_tunnel.json`, reused while resolving, and replaced once after a stale cached run fails. Both suites hold `tests/state/.live.lock`; still run with `--test-threads=1`. These paths remain at the workspace root despite crate relocation, are gitignored, and contain real secrets: never print, attach, or commit their contents or tokens. Test helpers fall back to public DNS-over-HTTPS if local hostname resolution fails.
+## Crates
 
-## Documentation and research
+| Crate | Description |
+|---|---|
+| [`libcfd`](https://crates.io/crates/libcfd) | Tunnel, edge and origin APIs |
+| [`libcfd-rpc`](https://crates.io/crates/libcfd-rpc) | Cap'n Proto RPC used for tunnel registration. Most users don't need to depend on it directly. |
 
-Generate API docs without executing examples:
+## Contributing
 
-```sh
-nix develop -c cargo doc --workspace --all-features --no-deps
-```
+See [CONTRIBUTING.md](CONTRIBUTING.md) for build, test and live-test instructions.
 
-Entry points include `create_quick_tunnel`, `run_quick_tunnel` (HTTP-only over QUIC), and `EdgeConnector` (full origin/transport selection). [`research/README.md`](research/README.md) indexes historical protocol briefs from the read-only `research/cloudflared/` reference checkout; they describe the reference, not a current implementation checklist. Contributor invariants and validation requirements are in [AGENTS.md](AGENTS.md).
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). libcfd is an independent implementation and is not affiliated with Cloudflare.

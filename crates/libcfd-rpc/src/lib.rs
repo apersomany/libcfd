@@ -1,18 +1,14 @@
 #![warn(missing_docs)]
 
-//! Cap'n Proto wire schemas and a minimal RPC client for Cloudflare Tunnel
-//! registration.
+//! Cloudflare Tunnel RPC for [`libcfd`](https://docs.rs/libcfd).
 //!
-//! This crate is the only crate allowed to depend on the `capnp` crates. The
-//! main `libcfd` crate interacts with tunnel registration exclusively through
-//! the typed [`tunnel::TunnelClient`] facade.
+//! This crate implements the Cap'n Proto messages and the minimal RPC client
+//! that `libcfd` uses to register tunnel connections with the edge. Most
+//! applications should depend on `libcfd` and not use this crate directly.
 //!
-//! Wire schemas live in this crate's `schemas/` directory; generated bindings
-//! are included from the build output. RPC I/O uses [`io::AsyncStream`]
-//! (`futures_io` traits); callers supply and drive the stream without a
-//! concrete executor type in this API. The typed [`tunnel::TunnelClient`]
-//! futures are `Send`. The generic [`RpcClient::call`] boundary requires
-//! `Send` callbacks and decoded output, keeping public call futures `Send`.
+//! [`tunnel::TunnelClient`] is the typed registration API.
+//! [`RpcClient::call`] is the lower-level call boundary. Both run over any
+//! [`AsyncStream`] (`futures_io` traits) and return `Send` futures.
 
 /// Server side of the edge's `CloudflaredServer` calls.
 pub mod cloudflared;

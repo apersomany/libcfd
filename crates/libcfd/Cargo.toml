@@ -9,6 +9,10 @@ readme = "../../README.md"
 keywords.workspace = true
 categories.workspace = true
 
+[package.metadata.docs.rs]
+# All default features plus axum; quiche is left out because it replaces quinn.
+features = ["axum-origin"]
+
 [features]
 default = ["quick-tunnel", "named-tunnel", "quic-edge", "h2-edge"]
 # Quick Tunnel support: the trycloudflare.com HTTP API client and `QuickTunnel`.
