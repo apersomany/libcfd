@@ -2,3 +2,11 @@
 members = ["crates/libcfd", "crates/libcfd-rpc"]
 default-members = ["crates/libcfd"]
 resolver = "3"
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/apersomany/libcfd"
+keywords = ["cloudflare", "tunnel", "cloudflared", "quic", "http2"]
+categories = ["network-programming", "web-programming"]

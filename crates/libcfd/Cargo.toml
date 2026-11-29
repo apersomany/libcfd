@@ -1,8 +1,13 @@
 [package]
 name = "libcfd"
-version = "0.3.0"
-edition = "2024"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A programmable Cloudflare Tunnel client library"
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
 
 [features]
 default = ["quick-tunnel", "named-tunnel", "quic-edge", "h2-edge"]
