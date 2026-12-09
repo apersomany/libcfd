@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use libcfd_rpc::AsyncStream;
 use libcfd_rpc::tunnel::{
-    ClientInformation, ConnectionOptions, ConnectionResponse, TunnelAuth, TunnelClient,
+    ClientInformation, ConnectionOptions, ConnectionResponse, TunnelAuthentication, TunnelClient,
 };
 
 #[cfg(quic_any)]
@@ -55,7 +55,7 @@ fn build_connection_options(options: &RegistrationOptions) -> ConnectionOptions 
             client_identifier: connector_client_identifier().to_vec(),
             features: options.features.clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            arch: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+            architecture: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
         },
         origin_local_ip: options.origin_local_ip.clone(),
         replace_existing: false,
@@ -114,13 +114,13 @@ pub(crate) async fn register_on_stream<S: AsyncStream + Unpin>(
     client.bootstrap().await?;
 
     let tunnel_identifier = tunnel.tunnel_identifier_bytes()?;
-    let auth = TunnelAuth {
+    let authentication = TunnelAuthentication {
         account_tag: tunnel.account_tag().to_string(),
         tunnel_secret: tunnel.tunnel_secret().to_vec(),
     };
     let options = build_connection_options(options);
     let response = client
-        .register_connection(auth, &tunnel_identifier, 0, &options)
+        .register_connection(authentication, &tunnel_identifier, 0, &options)
         .await?;
 
     let details = match response {

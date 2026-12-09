@@ -307,9 +307,9 @@ fn golden_connect_messages_match_crate_encoding() {
             ("HttpHost".into(), "example.com".into()),
         ],
     };
-    let message = libcfd_rpc::quic::encode_connect_request(&request).unwrap();
+    let bytes = libcfd_rpc::quic::encode_connect_request(&request);
     assert_eq!(
-        hex(&capnp::serialize::write_message_to_words(&message)),
+        hex(&bytes),
         golden_hex("connect-request")
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -323,9 +323,9 @@ fn golden_connect_messages_match_crate_encoding() {
             ("HttpHeader:content-type".into(), "text/plain".into()),
         ],
     };
-    let message = libcfd_rpc::quic::encode_connect_response(&response).unwrap();
+    let bytes = libcfd_rpc::quic::encode_connect_response(&response);
     assert_eq!(
-        hex(&capnp::serialize::write_message_to_words(&message)),
+        hex(&bytes),
         golden_hex("connect-response")
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -477,9 +477,9 @@ async fn read_message_multi_segment_round_trip() {
         .init_content()
         .init_as::<tunnelrpc_capnp::registration_server::register_connection_params::Builder>(
     );
-    let mut auth = params.reborrow().init_auth();
-    auth.set_account_tag("a".repeat(200));
-    auth.set_tunnel_secret(&[7u8; 32]);
+    let mut authentication = params.reborrow().init_auth();
+    authentication.set_account_tag("a".repeat(200));
+    authentication.set_tunnel_secret(&[7u8; 32]);
     payload.reborrow().init_cap_table(0);
 
     let mut bytes = Vec::new();
@@ -502,12 +502,12 @@ async fn read_message_multi_segment_round_trip() {
                 .get_as::<tunnelrpc_capnp::registration_server::register_connection_params::Reader<'_>>(
                 )
                 .unwrap();
-            let auth = params.get_auth().unwrap();
+            let authentication = params.get_auth().unwrap();
             assert_eq!(
-                auth.get_account_tag().unwrap().to_str().unwrap(),
+                authentication.get_account_tag().unwrap().to_str().unwrap(),
                 &"a".repeat(200)
             );
-            assert_eq!(auth.get_tunnel_secret().unwrap(), &[7u8; 32]);
+            assert_eq!(authentication.get_tunnel_secret().unwrap(), &[7u8; 32]);
         }
         _ => panic!("expected call"),
     }

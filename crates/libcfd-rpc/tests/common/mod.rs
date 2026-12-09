@@ -227,7 +227,7 @@ fn decode_register_params(payload: rpc_capnp::payload::Reader<'_>) -> Option<Dec
         .get_content()
         .get_as::<tunnelrpc_capnp::registration_server::register_connection_params::Reader<'_>>()
         .ok()?;
-    let auth = params.reborrow().get_auth().ok()?;
+    let authentication = params.reborrow().get_auth().ok()?;
     let options = params.reborrow().get_options().ok()?;
     let client = options.reborrow().get_client().ok()?;
     let mut features = Vec::new();
@@ -237,8 +237,13 @@ fn decode_register_params(payload: rpc_capnp::payload::Reader<'_>) -> Option<Dec
         }
     }
     Some(DecodedRegister {
-        account_tag: auth.get_account_tag().ok()?.to_str().ok()?.to_string(),
-        tunnel_secret: auth.get_tunnel_secret().ok()?.to_vec(),
+        account_tag: authentication
+            .get_account_tag()
+            .ok()?
+            .to_str()
+            .ok()?
+            .to_string(),
+        tunnel_secret: authentication.get_tunnel_secret().ok()?.to_vec(),
         tunnel_identifier: params.get_tunnel_id().ok()?.to_vec(),
         connection_index: params.get_conn_index(),
         options: ConnectionOptions {
@@ -246,7 +251,7 @@ fn decode_register_params(payload: rpc_capnp::payload::Reader<'_>) -> Option<Dec
                 client_identifier: client.get_client_id().ok()?.to_vec(),
                 features,
                 version: client.get_version().ok()?.to_str().ok()?.to_string(),
-                arch: client.get_arch().ok()?.to_str().ok()?.to_string(),
+                architecture: client.get_arch().ok()?.to_str().ok()?.to_string(),
             },
             origin_local_ip: options.get_origin_local_ip().ok()?.to_vec(),
             replace_existing: options.get_replace_existing(),

@@ -31,7 +31,7 @@ pub struct EdgeOptions {
     /// PEM-encoded CA certificates appended to the edge's available system
     /// PEM bundle and bundled Cloudflare origin roots. Does not affect the
     /// quick-tunnel HTTPS API's bundled web PKI roots.
-    pub ca_cert_pem: Option<Vec<u8>>,
+    pub ca_certificate_pem: Option<Vec<u8>>,
     /// JSON configuration pushed to the edge via `updateLocalConfiguration`
     /// for locally-managed tunnels.
     pub configuration_json: Vec<u8>,
@@ -60,7 +60,7 @@ impl std::fmt::Debug for EdgeOptions {
             .field("transport", &self.transport)
             .field("region", &self.region)
             .field("edge_ip_version", &self.edge_ip_version)
-            .field("ca_cert_pem", &self.ca_cert_pem)
+            .field("ca_certificate_pem", &self.ca_certificate_pem)
             .field("configuration_json", &self.configuration_json)
             .field("connect_timeout", &self.connect_timeout)
             .field("backoff", &self.backoff)
@@ -84,7 +84,7 @@ impl Default for EdgeOptions {
             transport: default_transport(),
             region: None,
             edge_ip_version: None,
-            ca_cert_pem: None,
+            ca_certificate_pem: None,
             configuration_json: default_configuration_json().into(),
             connect_timeout: Duration::from_secs(15),
             backoff: Duration::from_secs(1),

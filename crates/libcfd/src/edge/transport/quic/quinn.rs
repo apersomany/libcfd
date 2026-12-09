@@ -49,7 +49,7 @@ impl QuicConnection {
     /// Dials the edge over QUIC and returns once the handshake completes.
     pub(crate) async fn connect(
         peer: SocketAddr,
-        ca_cert_pem: Option<&[u8]>,
+        ca_certificate_pem: Option<&[u8]>,
     ) -> Result<QuicConnection> {
         let local = if peer.is_ipv4() {
             "0.0.0.0:0"
@@ -57,7 +57,7 @@ impl QuicConnection {
             "[::]:0"
         };
         let mut endpoint = Endpoint::client(local.parse().expect("static bind address"))?;
-        let mut client_config = client_config(ca_cert_pem)?;
+        let mut client_config = client_config(ca_certificate_pem)?;
         client_config.transport_config(Arc::new(transport_config()));
         endpoint.set_default_client_config(client_config);
         let endpoint = OwnedEndpoint(endpoint);
@@ -170,8 +170,8 @@ fn transport_config() -> TransportConfig {
 
 /// Builds a quinn client config trusting the system store plus the
 /// Cloudflare origin roots, with an optional user CA appended.
-fn client_config(ca_cert_pem: Option<&[u8]>) -> Result<quinn::ClientConfig> {
-    let mut tls = tls::tls_client_config(ca_cert_pem)?;
+fn client_config(ca_certificate_pem: Option<&[u8]>) -> Result<quinn::ClientConfig> {
+    let mut tls = tls::tls_client_config(ca_certificate_pem)?;
     tls.alpn_protocols = vec![EDGE_ALPN.to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|e| Error::quic(format!("quic tls configuration failed: {e}")))?;

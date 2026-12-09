@@ -116,7 +116,7 @@ impl EdgeConnector {
                     result = build_connection(
                         transport,
                         edge.address,
-                        self.options.ca_cert_pem.as_deref(),
+                        self.options.ca_certificate_pem.as_deref(),
                         self.options.connect_timeout,
                     ) => result,
                 };
@@ -203,23 +203,25 @@ impl EdgeConnector {
 async fn build_connection(
     transport: Transport,
     edge: std::net::SocketAddr,
-    ca_cert_pem: Option<&[u8]>,
+    ca_certificate_pem: Option<&[u8]>,
     connect_timeout: std::time::Duration,
 ) -> Result<Box<dyn EdgeConnection>> {
     match transport {
         #[cfg(quic_any)]
         Transport::Quic => {
-            let connection =
-                tokio::time::timeout(connect_timeout, QuicConnection::connect(edge, ca_cert_pem))
-                    .await
-                    .map_err(|_| Error::quic("edge connection timed out"))??;
+            let connection = tokio::time::timeout(
+                connect_timeout,
+                QuicConnection::connect(edge, ca_certificate_pem),
+            )
+            .await
+            .map_err(|_| Error::quic("edge connection timed out"))??;
             Ok(Box::new(connection))
         }
         #[cfg(feature = "h2-edge")]
         Transport::H2 => {
             let connection = tokio::time::timeout(
                 connect_timeout,
-                H2EdgeConnection::connect(edge, ca_cert_pem),
+                H2EdgeConnection::connect(edge, ca_certificate_pem),
             )
             .await
             .map_err(|_| Error::h2("edge connection timed out"))??;

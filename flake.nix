@@ -130,7 +130,7 @@
 
                 validation = rustPlatform.buildRustPackage {
                   pname = "libcfd-validation";
-                  version = "0.3.1";
+                  version = "0.4.0";
                   src = validationSource;
                   cargoLock.lockFile = ./Cargo.lock;
                   inherit nativeBuildInputs buildInputs;

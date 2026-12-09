@@ -160,7 +160,9 @@ async fn handle_h2_configuration(
         "err": response.error,
     }))
     .map_err(|e| Error::h2(e.to_string()))?;
-    let send = respond.send_response(http::Response::new(()), false)?;
+    let send = respond
+        .send_response(http::Response::new(()), false)
+        .map_err(|error| Error::h2(error.to_string()))?;
     let mut writer = SendStreamWriter::new(send);
     writer.write_all(reply.as_bytes()).await?;
     writer.close().await?;
@@ -176,7 +178,9 @@ async fn write_h2_response(mut respond: SendResponse<Bytes>, response: Response)
             .body(())
             .unwrap();
         *http_response.headers_mut() = encode_response_headers(&empty);
-        respond.send_response(http_response, true)?;
+        respond
+            .send_response(http_response, true)
+            .map_err(|error| Error::h2(error.to_string()))?;
         return Ok(());
     }
     let send = write_h2_headers(&mut respond, &response)?;

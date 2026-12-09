@@ -22,7 +22,7 @@ pub struct RunOptions {
     /// PEM-encoded CA certificates appended to the edge's available system
     /// PEM bundle and bundled Cloudflare origin roots. Does not affect the
     /// quick-tunnel HTTPS API's bundled web PKI roots.
-    pub ca_cert_pem: Option<Vec<u8>>,
+    pub ca_certificate_pem: Option<Vec<u8>>,
     /// JSON configuration pushed to the edge via `updateLocalConfiguration`
     /// for locally-managed tunnels.
     pub configuration_json: Vec<u8>,
@@ -36,7 +36,7 @@ impl Default for RunOptions {
     fn default() -> Self {
         Self {
             region: None,
-            ca_cert_pem: None,
+            ca_certificate_pem: None,
             configuration_json: default_configuration_json().into(),
             connect_timeout: Duration::from_secs(15),
             backoff: Duration::from_secs(1),
@@ -49,7 +49,7 @@ impl From<&RunOptions> for EdgeOptions {
         Self {
             transport: Transport::Quic,
             region: options.region.clone(),
-            ca_cert_pem: options.ca_cert_pem.clone(),
+            ca_certificate_pem: options.ca_certificate_pem.clone(),
             configuration_json: options.configuration_json.clone(),
             connect_timeout: options.connect_timeout,
             backoff: options.backoff,

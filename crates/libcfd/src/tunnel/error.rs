@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Errors from tunnel identities and the quick tunnel HTTP API.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The quick tunnel HTTP API rejected the request or returned an error.
     #[cfg(feature = "quick-tunnel")]

@@ -2,6 +2,7 @@ use thiserror::Error;
 
 /// Errors surfaced by the Cap'n Proto RPC layer.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum RpcError {
     /// The stream ended while a full RPC message was expected.
     #[error("rpc stream ended unexpectedly")]

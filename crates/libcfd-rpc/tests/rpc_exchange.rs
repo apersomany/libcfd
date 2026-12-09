@@ -5,8 +5,8 @@
 
 use libcfd_rpc::RpcClient;
 use libcfd_rpc::tunnel::{
-    ClientInformation, ConnectionOptions, ConnectionResponse, RegistrationFailure, TunnelAuth,
-    TunnelClient,
+    ClientInformation, ConnectionOptions, ConnectionResponse, RegistrationFailure,
+    TunnelAuthentication, TunnelClient,
 };
 
 mod common;
@@ -17,8 +17,8 @@ use common::{
     serve_mock_wrong_answer,
 };
 
-fn auth() -> TunnelAuth {
-    TunnelAuth {
+fn authentication() -> TunnelAuthentication {
+    TunnelAuthentication {
         account_tag: "account-tag-123".into(),
         tunnel_secret: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
     }
@@ -30,7 +30,7 @@ fn options() -> ConnectionOptions {
             client_identifier: b"0123456789abcdef".to_vec(),
             features: vec!["allow_remote_config".into(), "support_datagram_v2".into()],
             version: "2026.7.3".into(),
-            arch: "linux/amd64".into(),
+            architecture: "linux/amd64".into(),
         },
         origin_local_ip: vec![10, 0, 0, 1],
         replace_existing: false,
@@ -49,7 +49,12 @@ fn tunnel_client_registers_with_mock_edge() {
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
             client
-                .register_connection(auth(), &(0..16).collect::<Vec<u8>>(), 0, &options())
+                .register_connection(
+                    authentication(),
+                    &(0..16).collect::<Vec<u8>>(),
+                    0,
+                    &options(),
+                )
                 .await
                 .unwrap()
         };
@@ -99,7 +104,7 @@ fn tunnel_client_registers_with_mock_edge() {
             vec!["allow_remote_config", "support_datagram_v2"]
         );
         assert_eq!(decoded.options.client.version, "2026.7.3");
-        assert_eq!(decoded.options.client.arch, "linux/amd64");
+        assert_eq!(decoded.options.client.architecture, "linux/amd64");
         assert_eq!(decoded.options.origin_local_ip, vec![10, 0, 0, 1]);
         assert!(!decoded.options.replace_existing);
         assert_eq!(decoded.options.compression_quality, 0);
@@ -117,7 +122,12 @@ fn tunnel_client_permanent_registration_failure_is_typed() {
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
             client
-                .register_connection(auth(), &[0u8; 16], 0, &ConnectionOptions::default())
+                .register_connection(
+                    authentication(),
+                    &[0u8; 16],
+                    0,
+                    &ConnectionOptions::default(),
+                )
                 .await
                 .unwrap()
         };
@@ -143,7 +153,12 @@ fn tunnel_client_retryable_registration_failure_is_typed() {
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
             client
-                .register_connection(auth(), &[0u8; 16], 0, &ConnectionOptions::default())
+                .register_connection(
+                    authentication(),
+                    &[0u8; 16],
+                    0,
+                    &ConnectionOptions::default(),
+                )
                 .await
                 .unwrap()
         };
@@ -173,7 +188,12 @@ fn tunnel_client_remote_exception_becomes_typed_error() {
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
             client
-                .register_connection(auth(), &[0u8; 16], 0, &ConnectionOptions::default())
+                .register_connection(
+                    authentication(),
+                    &[0u8; 16],
+                    0,
+                    &ConnectionOptions::default(),
+                )
                 .await
         };
         let server_fut = async move { serve_mock_exception(server_stream, "boom").await };
@@ -217,7 +237,12 @@ fn tunnel_client_wrong_answer_identifier_fails_safely() {
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
             client
-                .register_connection(auth(), &[0u8; 16], 0, &ConnectionOptions::default())
+                .register_connection(
+                    authentication(),
+                    &[0u8; 16],
+                    0,
+                    &ConnectionOptions::default(),
+                )
                 .await
         };
         let server_fut = async move { serve_mock_wrong_answer(server_stream).await };
@@ -245,7 +270,12 @@ fn tunnel_client_unexpected_message_kind_fails_safely() {
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
             client
-                .register_connection(auth(), &[0u8; 16], 0, &ConnectionOptions::default())
+                .register_connection(
+                    authentication(),
+                    &[0u8; 16],
+                    0,
+                    &ConnectionOptions::default(),
+                )
                 .await
         };
         let server_fut = async move { serve_mock_unexpected_kind(server_stream).await };
@@ -273,7 +303,12 @@ fn tunnel_client_garbage_after_bootstrap_fails_safely() {
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
             client
-                .register_connection(auth(), &[0u8; 16], 0, &ConnectionOptions::default())
+                .register_connection(
+                    authentication(),
+                    &[0u8; 16],
+                    0,
+                    &ConnectionOptions::default(),
+                )
                 .await
         };
         let server_fut = async move { serve_mock_garbage(server_stream, &[0xff; 32]).await };
@@ -296,7 +331,12 @@ fn tunnel_client_eof_after_bootstrap_fails_safely() {
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
             client
-                .register_connection(auth(), &[0u8; 16], 0, &ConnectionOptions::default())
+                .register_connection(
+                    authentication(),
+                    &[0u8; 16],
+                    0,
+                    &ConnectionOptions::default(),
+                )
                 .await
         };
         let server_fut = async move { serve_mock_close_after_bootstrap(server_stream).await };
@@ -402,15 +442,15 @@ fn rpc_and_typed_client_futures_are_send() {
     ));
     let mut client = TunnelClient::new(rpc);
     assert_send(client.bootstrap());
-    assert_send(client.register_connection(auth(), &[0; 16], 0, &options()));
+    assert_send(client.register_connection(authentication(), &[0; 16], 0, &options()));
     assert_send(client.unregister_connection());
     assert_send(client.update_local_configuration(b"{}"));
     assert_send(client.close());
 }
 
 #[test]
-fn tunnel_auth_debug_omits_secret() {
-    let credentials = auth();
+fn tunnel_authentication_debug_omits_secret() {
+    let credentials = authentication();
     let debug = format!("{credentials:?}");
     assert!(debug.contains("account-tag-123"));
     assert!(!debug.contains(&format!("{:?}", credentials.tunnel_secret)));

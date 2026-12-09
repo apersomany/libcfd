@@ -89,19 +89,16 @@ pub async fn write_connect_response<S: AsyncStream + Unpin>(
     stream: &mut S,
     response: &ConnectResponse,
 ) -> Result<()> {
-    let message = encode_connect_response(response)?;
-    let bytes = crate::io::serialize_message(&message);
+    let bytes = encode_connect_response(response);
     crate::io::write_raw(stream, &bytes).await
 }
 
-/// Encodes a `ConnectResponse` into a Cap'n Proto message.
+/// Encodes a `ConnectResponse` into framed Cap'n Proto message bytes.
 ///
 /// Matches cloudflared's `ConnectResponse.ToPogs`: the error field stays a
 /// null pointer when empty (capnp-go leaves it unset), keeping the wire
 /// bytes identical to the reference implementation.
-pub fn encode_connect_response(
-    response: &ConnectResponse,
-) -> Result<capnp::message::Builder<capnp::message::HeapAllocator>> {
+pub fn encode_connect_response(response: &ConnectResponse) -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
     let mut root = message.init_root::<mpc::connect_response::Builder>();
     if !response.error.is_empty() {
@@ -115,14 +112,11 @@ pub fn encode_connect_response(
         entry.set_key(key);
         entry.set_val(val);
     }
-    Ok(message)
+    crate::io::serialize_message(&message)
 }
 
-/// Encodes a `ConnectRequest` into a Cap'n Proto message (used by tests and
-/// the mock edge).
-pub fn encode_connect_request(
-    request: &ConnectRequest,
-) -> Result<capnp::message::Builder<capnp::message::HeapAllocator>> {
+/// Encodes a `ConnectRequest` into framed Cap'n Proto message bytes.
+pub fn encode_connect_request(request: &ConnectRequest) -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
     let mut root = message.init_root::<mpc::connect_request::Builder>();
     root.set_dest(&request.destination);
@@ -133,17 +127,7 @@ pub fn encode_connect_request(
         entry.set_key(key);
         entry.set_val(val);
     }
-    Ok(message)
-}
-
-/// Writes a `ConnectRequest` message to a stream (used by the mock edge).
-pub async fn write_connect_request<S: AsyncStream + Unpin>(
-    stream: &mut S,
-    request: &ConnectRequest,
-) -> Result<()> {
-    let message = encode_connect_request(request)?;
-    let bytes = crate::io::serialize_message(&message);
-    crate::io::write_raw(stream, &bytes).await
+    crate::io::serialize_message(&message)
 }
 
 fn decode_connect_request_message<R: capnp::message::ReaderSegments>(
@@ -193,23 +177,6 @@ pub fn decode_connect_response_bytes(bytes: &[u8]) -> Result<ConnectResponse> {
     Ok(ConnectResponse { error, metadata })
 }
 
-/// Reads a `ConnectResponse` message from a stream (used by the mock edge).
-pub async fn read_connect_response<S: AsyncStream + Unpin>(
-    stream: &mut S,
-) -> Result<ConnectResponse> {
-    let reader = read_message(stream).await?;
-    let root = reader.get_root::<mpc::connect_response::Reader>()?;
-    let error = root.get_error()?.to_str()?.to_string();
-    let mut metadata = Vec::new();
-    for entry in root.get_metadata()? {
-        metadata.push((
-            entry.get_key()?.to_str()?.to_string(),
-            entry.get_val()?.to_str()?.to_string(),
-        ));
-    }
-    Ok(ConnectResponse { error, metadata })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,8 +191,7 @@ mod tests {
                 ("HttpHost".into(), "example.com".into()),
             ],
         };
-        let message = encode_connect_request(&request).unwrap();
-        let bytes = capnp::serialize::write_message_to_words(&message);
+        let bytes = encode_connect_request(&request);
         let decoded = decode_connect_request_bytes(&bytes).unwrap();
         assert_eq!(decoded.destination, request.destination);
         assert_eq!(decoded.connection_type, request.connection_type);
@@ -241,8 +207,7 @@ mod tests {
                 ("HttpHeader:content-type".into(), "text/plain".into()),
             ],
         };
-        let message = encode_connect_response(&response).unwrap();
-        let bytes = capnp::serialize::write_message_to_words(&message);
+        let bytes = encode_connect_response(&response);
         let decoded = decode_connect_response_bytes(&bytes).unwrap();
         assert_eq!(decoded.error, "");
         assert_eq!(decoded.metadata, response.metadata);

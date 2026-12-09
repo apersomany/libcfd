@@ -18,7 +18,7 @@ fn send_check_tunnel() -> libcfd::Tunnel {
         name: String::new(),
         hostname: "example.trycloudflare.com".into(),
         account_tag: "tag".into(),
-        secret: vec![1, 2, 3],
+        tunnel_secret: vec![1, 2, 3],
     })
 }
 
@@ -52,7 +52,7 @@ fn public_futures_are_send() {
             name: String::new(),
             hostname: "example.trycloudflare.com".into(),
             account_tag: "tag".into(),
-            secret: vec![1, 2, 3],
+            tunnel_secret: vec![1, 2, 3],
         };
         let origin = |_request: libcfd::Request, respond: libcfd::HttpResponder| {
             respond.send(libcfd::Response::new(

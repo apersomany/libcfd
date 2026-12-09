@@ -64,7 +64,7 @@ impl Tunnel {
     pub fn tunnel_secret(&self) -> &[u8] {
         match self {
             #[cfg(feature = "quick-tunnel")]
-            Self::Quick(t) => &t.secret,
+            Self::Quick(t) => &t.tunnel_secret,
             #[cfg(feature = "named-tunnel")]
             Self::Named(t) => &t.tunnel_secret,
         }
@@ -125,7 +125,7 @@ mod tests {
             name: String::new(),
             hostname: "abc.trycloudflare.com".into(),
             account_tag: "tag".into(),
-            secret: b"secret".to_vec(),
+            tunnel_secret: b"secret".to_vec(),
         }
     }
 
@@ -165,7 +165,7 @@ mod tests {
         #[cfg(feature = "quick-tunnel")]
         {
             let quick = quick();
-            let secret_bytes = format!("{:?}", quick.secret);
+            let secret_bytes = format!("{:?}", quick.tunnel_secret);
             for debug in [format!("{quick:?}"), format!("{:?}", Tunnel::quick(quick))] {
                 assert!(debug.contains("abc.trycloudflare.com"));
                 assert!(!debug.contains(&secret_bytes));

@@ -18,7 +18,7 @@ libcfd connects to the Cloudflare edge and serves tunnel traffic through handler
 
 ```toml
 [dependencies]
-libcfd = "0.3"
+libcfd = "0.4"
 http = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 ```
@@ -124,7 +124,7 @@ The run futures take a shutdown future. When it resolves, libcfd unregisters fro
 
 - `Debug` output of tunnel credentials redacts secrets. Serialized credentials and raw fields still contain them, so keep them out of logs.
 - libcfd emits diagnostics through [`tracing`](https://crates.io/crates/tracing) and never installs a global subscriber.
-- Edge connections trust the system CA bundle (on Linux and other Unix-like systems), the bundled Cloudflare origin roots, and an optional extra CA from `EdgeOptions::ca_cert_pem`. Quick-tunnel creation uses the bundled `webpki-roots`.
+- Edge connections trust the system CA bundle (on Linux and other Unix-like systems), the bundled Cloudflare origin roots, and an optional extra CA from `EdgeOptions::ca_certificate_pem`. Quick-tunnel creation uses the bundled `webpki-roots`.
 
 ## Crates
 

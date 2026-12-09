@@ -52,7 +52,7 @@ impl QuicConnection {
     /// Dials the edge over QUIC and returns once the handshake completes.
     pub(crate) async fn connect(
         peer: SocketAddr,
-        ca_cert_pem: Option<&[u8]>,
+        ca_certificate_pem: Option<&[u8]>,
     ) -> Result<QuicConnection> {
         let socket = match peer {
             SocketAddr::V4(_) => UdpSocket::bind("0.0.0.0:0").await?,
@@ -61,8 +61,10 @@ impl QuicConnection {
         socket.connect(peer).await?;
         let local = socket.local_addr()?;
 
-        let mut configuration = tls::client_config(ca_cert_pem)?;
-        configuration.set_application_protos(&[EDGE_ALPN])?;
+        let mut configuration = tls::client_config(ca_certificate_pem)?;
+        configuration
+            .set_application_protos(&[EDGE_ALPN])
+            .map_err(|error| Error::quic(error.to_string()))?;
         configuration.set_max_idle_timeout(
             u64::try_from(MAXIMUM_IDLE_TIMEOUT.as_millis()).expect("idle timeout fits"),
         );
@@ -77,10 +79,11 @@ impl QuicConnection {
         configuration.set_disable_active_migration(true);
 
         let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
-        boring::rand::rand_bytes(&mut scid)?;
+        boring::rand::rand_bytes(&mut scid).map_err(|error| Error::tls(error.to_string()))?;
         let scid = quiche::ConnectionId::from_ref(&scid);
 
-        let connection = quiche::connect(Some(EDGE_SNI), &scid, local, peer, &mut configuration)?;
+        let connection = quiche::connect(Some(EDGE_SNI), &scid, local, peer, &mut configuration)
+            .map_err(|error| Error::quic(error.to_string()))?;
 
         let inner = Arc::new(Mutex::new(Inner {
             connection,

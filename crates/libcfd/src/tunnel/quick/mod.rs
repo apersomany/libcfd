@@ -49,8 +49,8 @@ pub struct QuickTunnel {
     pub account_tag: String,
     /// The registration secret (sensitive opaque bytes), redacted in `Debug`
     /// but included in serialization.
-    #[serde(with = "crate::tunnel::secret")]
-    pub secret: Vec<u8>,
+    #[serde(rename = "secret", with = "crate::tunnel::secret")]
+    pub tunnel_secret: Vec<u8>,
 }
 
 impl std::fmt::Debug for QuickTunnel {
@@ -60,7 +60,7 @@ impl std::fmt::Debug for QuickTunnel {
             .field("name", &self.name)
             .field("hostname", &self.hostname)
             .field("account_tag", &self.account_tag)
-            .field("secret", &"[REDACTED]")
+            .field("tunnel_secret", &"[REDACTED]")
             .finish()
     }
 }
@@ -120,7 +120,7 @@ struct QuickTunnelError {
 /// This mirrors `cloudflared tunnel --url` with no account: the service
 /// assigns the tunnel and returns its credentials. Requires an active
 /// Tokio runtime with I/O and time enabled. HTTPS verification uses bundled
-/// `webpki-roots`, not the OS trust store or edge `ca_cert_pem` options.
+/// `webpki-roots`, not the OS trust store or edge `ca_certificate_pem` options.
 pub async fn create_quick_tunnel(options: &QuickTunnelOptions) -> Result<QuickTunnel> {
     let url = format!("{}/tunnel", options.service_url.trim_end_matches('/'));
     let headers = vec![(
@@ -162,7 +162,7 @@ pub(crate) fn parse_response(body: &[u8]) -> Result<QuickTunnel> {
         name: result.name,
         hostname: result.hostname,
         account_tag: result.account_tag,
-        secret: result.secret,
+        tunnel_secret: result.secret,
     })
 }
 
@@ -176,7 +176,7 @@ mod tests {
             name: String::new(),
             hostname: "abc.trycloudflare.com".into(),
             account_tag: "tag".into(),
-            secret: b"secret".to_vec(),
+            tunnel_secret: b"secret".to_vec(),
         }
     }
 

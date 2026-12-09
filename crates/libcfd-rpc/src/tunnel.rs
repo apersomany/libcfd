@@ -21,7 +21,7 @@ pub struct ClientInformation {
     /// The client version string.
     pub version: String,
     /// The client OS/architecture string.
-    pub arch: String,
+    pub architecture: String,
 }
 
 /// Parameters sent with `registerConnection`.
@@ -41,16 +41,16 @@ pub struct ConnectionOptions {
 
 /// Credentials proving ownership of the tunnel.
 #[derive(Clone, Default)]
-pub struct TunnelAuth {
+pub struct TunnelAuthentication {
     /// The account tag that owns the tunnel.
     pub account_tag: String,
     /// The tunnel secret (sensitive opaque bytes), redacted in `Debug`.
     pub tunnel_secret: Vec<u8>,
 }
 
-impl std::fmt::Debug for TunnelAuth {
+impl std::fmt::Debug for TunnelAuthentication {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TunnelAuth")
+        f.debug_struct("TunnelAuthentication")
             .field("account_tag", &self.account_tag)
             .field("tunnel_secret", &"[REDACTED]")
             .finish()
@@ -110,12 +110,11 @@ impl<S: crate::io::AsyncStream + Unpin> TunnelClient<S> {
     /// Calls `registerConnection` with the tunnel credentials and options.
     pub async fn register_connection(
         &mut self,
-        auth: TunnelAuth,
+        authentication: TunnelAuthentication,
         tunnel_identifier: &[u8],
         connection_index: u8,
         options: &ConnectionOptions,
     ) -> Result<ConnectionResponse> {
-        let auth_ = auth;
         let tunnel_identifier = tunnel_identifier.to_vec();
         let options = options.clone();
         self.rpc
@@ -130,8 +129,8 @@ impl<S: crate::io::AsyncStream + Unpin> TunnelClient<S> {
                         .init_as::<tunnelrpc_capnp::registration_server::register_connection_params::Builder>();
                     {
                         let mut a = parameters.reborrow().init_auth();
-                        a.set_account_tag(&auth_.account_tag);
-                        a.set_tunnel_secret(&auth_.tunnel_secret);
+                        a.set_account_tag(&authentication.account_tag);
+                        a.set_tunnel_secret(&authentication.tunnel_secret);
                     }
                     parameters.set_tunnel_id(&tunnel_identifier);
                     parameters.set_conn_index(connection_index);
@@ -146,7 +145,7 @@ impl<S: crate::io::AsyncStream + Unpin> TunnelClient<S> {
                             features.set(i as u32, f);
                         }
                         c.set_version(&options.client.version);
-                        c.set_arch(&options.client.arch);
+                        c.set_arch(&options.client.architecture);
                         o.set_origin_local_ip(&options.origin_local_ip);
                         o.set_replace_existing(options.replace_existing);
                         o.set_compression_quality(options.compression_quality);
@@ -255,6 +254,7 @@ impl ConnectionResponse {
 
 /// A typed registration failure, split by retryability.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum RegistrationFailure {
     /// The edge asked us to retry after a delay.
     Retryable {

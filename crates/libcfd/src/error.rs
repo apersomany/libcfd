@@ -6,6 +6,7 @@ use thiserror::Error;
 /// `edge::Error`, and `origin::Error` types; match on the inner variant
 /// to handle a specific failure.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// A tunnel identity or the quick tunnel HTTP API failed.
     #[cfg(any_tunnel)]
@@ -18,14 +19,6 @@ pub enum Error {
     /// An origin handler or its byte stream failed.
     #[error(transparent)]
     Origin(#[from] crate::origin::Error),
-}
-
-/// Maps a bare string to an origin-handler failure, so handlers can write
-/// `Err("message".into())`.
-impl From<String> for Error {
-    fn from(message: String) -> Self {
-        Self::Origin(crate::origin::Error::Handler(message))
-    }
 }
 
 /// I/O failures in the edge path surface as `Error::Edge(edge::Error::Io)`.
@@ -41,27 +34,6 @@ impl From<std::io::Error> for Error {
 #[cfg(edge_conn)]
 impl From<libcfd_rpc::RpcError> for Error {
     fn from(error: libcfd_rpc::RpcError) -> Self {
-        Self::Edge(error.into())
-    }
-}
-
-#[cfg(feature = "quic-edge-quiche")]
-impl From<boring::error::ErrorStack> for Error {
-    fn from(error: boring::error::ErrorStack) -> Self {
-        Self::Edge(error.into())
-    }
-}
-
-#[cfg(h2_any)]
-impl From<h2::Error> for Error {
-    fn from(error: h2::Error) -> Self {
-        Self::Edge(error.into())
-    }
-}
-
-#[cfg(feature = "quic-edge-quiche")]
-impl From<quiche::Error> for Error {
-    fn from(error: quiche::Error) -> Self {
         Self::Edge(error.into())
     }
 }
@@ -117,6 +89,11 @@ impl Error {
     #[cfg(quic_any)]
     pub(crate) fn quic(message: impl Into<String>) -> Self {
         Self::Edge(crate::edge::Error::Quic(message.into()))
+    }
+
+    #[cfg(all(quic_any, quic_quiche))]
+    pub(crate) fn tls(message: impl Into<String>) -> Self {
+        Self::Edge(crate::edge::Error::Tls(message.into()))
     }
 
     #[cfg(edge_conn)]

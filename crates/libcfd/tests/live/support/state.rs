@@ -180,7 +180,7 @@ fn load_quick_tunnel() -> Option<QuickTunnel> {
     if tunnel.tunnel_identifier.is_empty()
         || tunnel.hostname.is_empty()
         || tunnel.account_tag.is_empty()
-        || tunnel.secret.is_empty()
+        || tunnel.tunnel_secret.is_empty()
         || tunnel.tunnel_identifier_bytes().is_err()
     {
         tracing::warn!("cached quick tunnel credentials are incomplete; discarding");

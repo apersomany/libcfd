@@ -57,5 +57,5 @@ pub use quic::{
 pub use rpc::{Incoming, RpcClient, read_incoming, send_exception};
 pub use tunnel::{
     ClientInformation, ConnectionDetails, ConnectionError, ConnectionOptions, ConnectionResponse,
-    RegistrationFailure, TunnelAuth, TunnelClient,
+    RegistrationFailure, TunnelAuthentication, TunnelClient,
 };
