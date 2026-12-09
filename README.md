@@ -74,13 +74,13 @@ EdgeConnector::new(EdgeOptions::default())
 
 More complete programs are in [`crates/libcfd/examples`](crates/libcfd/examples):
 
-| Example | Description |
+| Example | What it shows |
 |---|---|
-| `quick_tunnel` | Quick tunnel over QUIC |
-| `h2_tunnel` | Quick tunnel over HTTP/2 |
-| `origin_ws_tcp` | WebSocket and TCP echo origins |
-| `axum_tunnel` | Serve an axum `Router` (requires `axum-origin`) |
-| `named_tunnel` | Named tunnel from a credentials file or connector token |
+| `quick_tunnel` | The smallest program: an HTTP handler on a temporary URL |
+| `named_tunnel` | A named tunnel from a credentials file or connector token, with transport choice |
+| `websocket_echo` | A WebSocket origin backed by a WebSocket library |
+| `tcp_forward` | Forwarding a named tunnel's TCP traffic to a local service |
+| `axum_router` | Serving an axum `Router` (needs the `axum-origin` feature) |
 
 ```sh
 cargo run -p libcfd --example quick_tunnel

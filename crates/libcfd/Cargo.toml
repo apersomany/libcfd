@@ -74,11 +74,13 @@ webpki-roots = { version = "1.0", optional = true }
 
 [dev-dependencies]
 fs2 = "0.4"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-pki-types = "1.15"
 serde_json = "1.0"
 tokio = { version = "1.53", features = ["rt-multi-thread", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
+tokio-tungstenite = { version = "0.30", default-features = false }
 tokio-util = { version = "0.7", features = ["compat"] }
 tracing-subscriber = "0.3"
 webpki-roots = "1.0"
@@ -88,17 +90,17 @@ name = "quick_tunnel"
 required-features = ["quick-tunnel", "quic-edge"]
 
 [[example]]
-name = "h2_tunnel"
-required-features = ["quick-tunnel", "h2-edge"]
-
-[[example]]
 name = "named_tunnel"
 required-features = ["named-tunnel", "quic-edge", "h2-edge"]
 
 [[example]]
-name = "origin_ws_tcp"
+name = "websocket_echo"
 required-features = ["quick-tunnel", "quic-edge"]
 
 [[example]]
-name = "axum_tunnel"
+name = "tcp_forward"
+required-features = ["named-tunnel", "quic-edge"]
+
+[[example]]
+name = "axum_router"
 required-features = ["quick-tunnel", "quic-edge", "axum-origin"]
