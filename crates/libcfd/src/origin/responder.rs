@@ -8,12 +8,12 @@ use crate::origin::stream::{Stream, WebSocketConnection};
 /// Answers one HTTP request with a response or a failure.
 ///
 /// Transports hand an `HttpResponder` to every
-/// [`HttpOrigin`](crate::HttpOrigin) call. `send` delivers the
-/// [`Response`] to the edge; `fail` writes the message back as an error
-/// response. Handlers that need to await origin I/O may move the responder
-/// into a spawned task and respond when the work completes. The responder
-/// is consumed by responding; dropping it without responding surfaces as a
-/// "handler produced no response" error to the edge.
+/// [`HttpOrigin`](crate::HttpOrigin) call. [`send`](Self::send) delivers the
+/// [`Response`] to the edge; [`fail`](Self::fail) writes the message back as
+/// an error response. Handlers that await origin I/O may move the responder
+/// into a spawned task and respond when the work completes. Dropping the
+/// responder without responding surfaces as an
+/// `"origin handler produced no response"` error to the edge.
 pub struct HttpResponder {
     tx: oneshot::Sender<Result<Response, String>>,
 }
@@ -38,13 +38,13 @@ impl HttpResponder {
     }
 }
 
-/// Answers one websocket stream with the handshake and origin stream.
+/// Answers one WebSocket stream with the handshake and origin stream.
 ///
 /// Transports hand a `WebSocketResponder` to every
 /// [`StreamOrigin<WebSocketResponder>`](crate::StreamOrigin) call.
-/// `upgrade` delivers the [`WebSocketConnection`] (the 101 response headers
-/// plus the origin byte stream) to the edge; `fail` writes the message back
-/// as an error response.
+/// [`upgrade`](Self::upgrade) delivers the [`WebSocketConnection`] (the 101
+/// response headers plus the origin byte stream) to the edge;
+/// [`fail`](Self::fail) writes the message back as an error response.
 pub struct WebSocketResponder {
     tx: oneshot::Sender<Result<WebSocketConnection, String>>,
 }
@@ -57,7 +57,7 @@ impl WebSocketResponder {
         (Self { tx }, rx)
     }
 
-    /// Accepts the websocket upgrade: the handshake response headers plus
+    /// Accepts the WebSocket upgrade with the handshake response headers and
     /// the origin byte stream to pump with the edge.
     pub fn upgrade(self, connection: WebSocketConnection) {
         let _ = self.tx.send(Ok(connection));
@@ -73,10 +73,11 @@ impl WebSocketResponder {
 /// Answers one raw TCP stream with the origin stream.
 ///
 /// Transports hand a `TcpResponder` to every
-/// [`StreamOrigin<TcpResponder>`](crate::StreamOrigin) call. `stream`
-/// delivers the byte stream to pump with the edge; the transport owns the
-/// proxy acknowledgement (a bare ack over QUIC, a synthesized 101 over
-/// HTTP/2). `fail` writes the message back as an error response.
+/// [`StreamOrigin<TcpResponder>`](crate::StreamOrigin) call.
+/// [`stream`](Self::stream) delivers the byte stream to pump with the edge;
+/// the transport owns the proxy acknowledgement (an empty `ConnectResponse`
+/// acknowledgement over QUIC, a synthesized 101 over HTTP/2).
+/// [`fail`](Self::fail) writes the message back as an error response.
 pub struct TcpResponder {
     tx: oneshot::Sender<Result<Stream, String>>,
 }
@@ -101,8 +102,8 @@ impl TcpResponder {
     }
 }
 
-/// The responder family [`StreamOrigin`](crate::StreamOrigin) accepts:
-/// websocket and TCP streams.
+/// Responder family accepted by [`StreamOrigin`](crate::StreamOrigin):
+/// WebSocket and TCP streams.
 pub trait StreamResponder: Send {}
 
 impl StreamResponder for WebSocketResponder {}

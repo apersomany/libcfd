@@ -42,8 +42,7 @@ fn main() {
             check_fresh(&output_directory);
         }
     } else {
-        // No capnp compiler: fall back to the committed generated code so
-        // consumers never need to install capnproto to build this crate.
+        // Fall back to committed bindings when the capnp compiler is absent.
         for file in generated_names() {
             std::fs::copy(
                 Path::new("pregenerated").join(&file),

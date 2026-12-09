@@ -21,6 +21,7 @@ const DNS_FLAG_TRUNCATED: u16 = 0x0200;
 const DNS_RCODE_MASK: u16 = 0x000f;
 const DNS_TYPE_SRV: u16 = 33;
 const DNS_CLASS_IN: u16 = 1;
+const DNS_QUESTION_TRAILER_BYTES: usize = 4;
 
 /// One resolved edge address.
 #[derive(Debug, Clone, PartialEq)]
@@ -276,16 +277,15 @@ fn parse_srv_response(bytes: &[u8], identifier: u16) -> io::Result<Vec<(String, 
     let question_count = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
     let answer_count = u16::from_be_bytes([bytes[6], bytes[7]]) as usize;
     let mut position = 12usize;
-    // Skip the question section.
     for _ in 0..question_count {
         position = skip_name(bytes, position)?;
-        if position + 4 > bytes.len() {
+        if position + DNS_QUESTION_TRAILER_BYTES > bytes.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "truncated dns question",
             ));
         }
-        position += 4; // qtype + qclass
+        position += DNS_QUESTION_TRAILER_BYTES;
     }
 
     let mut records = Vec::new();

@@ -3,8 +3,8 @@
 //! [`EdgeConnector`] orchestrates edge discovery, connection establishment,
 //! retries, and transport selection. QUIC is enabled by `quic-edge`,
 //! `quic-edge-quinn`, or `quic-edge-quiche`; HTTP/2 by `h2-edge`. Edge APIs
-//! also require a tunnel feature. Network execution requires Tokio with
-//! I/O and time enabled, without exposing its concrete types publicly.
+//! also require a tunnel feature. The public API is runtime-agnostic, while
+//! network execution requires a Tokio runtime with I/O and time enabled.
 
 pub(crate) mod configuration;
 mod connector;
@@ -20,7 +20,7 @@ pub(crate) use discovery::discover_edges;
 pub use configuration::RemoteConfiguration;
 pub use connector::{EdgeConnector, EdgeOptions, Transport, default_configuration_json};
 
-/// An owned library task must never detach when its owner is cancelled.
+/// Library-owned task that aborts on drop so cancellation never detaches it.
 #[cfg(any(feature = "h2-edge", quic_quiche))]
 pub(crate) struct OwnedTask<T>(tokio::task::JoinHandle<T>);
 

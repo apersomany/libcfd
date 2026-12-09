@@ -76,7 +76,7 @@ fn connector_client_identifier() -> &'static [u8; 16] {
     })
 }
 
-/// The socket IP as 4 or 16 bytes, sent as the registration `originLocalIp`
+/// Returns the raw 4-byte IPv4 or 16-byte IPv6 address sent as `originLocalIp`
 /// (cloudflared uses the local address for HTTP/2 and the edge address for QUIC).
 pub(crate) fn socket_ip_bytes(address: &std::net::SocketAddr) -> Vec<u8> {
     match address.ip() {

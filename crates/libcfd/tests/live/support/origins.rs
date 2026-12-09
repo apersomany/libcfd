@@ -66,7 +66,7 @@ fn echo_stream() -> Stream {
     Stream::from_io(libcfd_end.compat())
 }
 
-/// Answers websocket upgrades with the RFC 6455 handshake and echoes the
+/// Answers WebSocket upgrades with the RFC 6455 handshake and echoes the
 /// raw frame bytes back.
 #[cfg(quic_quinn)]
 #[derive(Clone)]

@@ -5,9 +5,9 @@ use futures_io::{AsyncRead, AsyncWrite};
 
 use crate::error::{Result, RpcError};
 
-/// A bidirectional byte stream capable of carrying RPC messages.
+/// Bidirectional byte stream capable of carrying RPC messages.
 ///
-/// This mirrors the transport cloudflared uses for its registration stream:
+/// Mirrors the transport cloudflared uses for its registration stream:
 /// a single full-duplex stream (QUIC stream or HTTP/2 request/response body).
 pub trait AsyncStream: AsyncRead + AsyncWrite + Send + Unpin {}
 
@@ -44,7 +44,7 @@ pub async fn read_message<S: AsyncStream + Unpin>(
     }
     builder.try_push_segment(first)?;
     if segment_count > 1 {
-        // Go: streamHeaderSize(maxSeg) = (4 + 4*numSegments + 7) & !7
+        // Cap'n Proto pads the segment-length table to an 8-byte word boundary.
         let header_size = (4 + 4 * segment_count + 7) & !7;
         let mut sizes = vec![0u8; header_size - 8];
         read_exact(stream, &mut sizes).await?;
@@ -74,17 +74,17 @@ pub async fn read_message<S: AsyncStream + Unpin>(
 /// one header word per segment this bounds a single message.
 const MAXIMUM_TOTAL_WORDS: usize = 8 * 1024 * 1024;
 
-/// Serializes a Cap'n Proto message (including its segment table) to framed
-/// bytes. Synchronous so no non-`Send` capnp builder state is held across an
-/// await; write the result with [`write_raw`].
+/// Serializes a Cap'n Proto message (including its segment table) to framed bytes.
+///
+/// Synchronous so no non-`Send` Cap'n Proto builder crosses an await; write the
+/// result with [`write_raw`].
 pub fn serialize_message(
     message: &capnp::message::Builder<capnp::message::HeapAllocator>,
 ) -> Vec<u8> {
     capnp::serialize::write_message_to_words(message)
 }
 
-/// Writes already-framed bytes (as produced by `serialize::write_message_to_words`)
-/// to the stream.
+/// Writes framed Cap'n Proto bytes (as produced by [`serialize_message`]) to the stream.
 pub async fn write_raw<S: AsyncStream + Unpin>(stream: &mut S, bytes: &[u8]) -> Result<()> {
     write_all(stream, bytes).await?;
     Ok(())

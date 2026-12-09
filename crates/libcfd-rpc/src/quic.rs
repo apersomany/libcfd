@@ -1,8 +1,7 @@
-//! Plain-Rust types for the QUIC per-stream metadata protocol.
+//! QUIC per-stream metadata protocol types and codecs.
 //!
-//! The wire format is Cap'n Proto (see `quic_metadata_protocol.capnp`);
-//! encoding and decoding happen here so the `libcfd` crate never touches
-//! `capnp` directly.
+//! The wire format is Cap'n Proto (`quic_metadata_protocol.capnp`); encoding
+//! and decoding stay in this module so `libcfd` never depends on `capnp`.
 
 use crate::error::Result;
 use crate::io::{AsyncStream, read_message};
@@ -27,14 +26,14 @@ pub const HTTP_HEADER_KEY: &str = "HttpHeader";
 /// Metadata key carrying the HTTP response status on a data stream.
 pub const HTTP_STATUS_KEY: &str = "HttpStatus";
 
-/// The kind of connection the edge requests on a data stream.
+/// Kind of connection the edge requests on a data stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionType {
-    /// A regular HTTP request.
+    /// Regular HTTP request.
     Http,
-    /// A websocket upgrade.
+    /// WebSocket upgrade.
     Websocket,
-    /// A raw TCP stream.
+    /// Raw TCP stream.
     Tcp,
 }
 
@@ -56,12 +55,12 @@ impl ConnectionType {
     }
 }
 
-/// The connection request sent by the edge on a data stream.
+/// Connection request sent by the edge on a data stream.
 #[derive(Debug, Clone)]
 pub struct ConnectRequest {
-    /// The destination host and path (e.g. `http://example.com/path`).
+    /// Destination host and path (for example, `http://example.com/path`).
     pub destination: String,
-    /// Whether the stream carries HTTP, websocket, or raw TCP traffic.
+    /// Whether the stream carries HTTP, WebSocket, or raw TCP traffic.
     pub connection_type: ConnectionType,
     /// Method, host, and per-header metadata entries.
     pub metadata: Vec<(String, String)>,

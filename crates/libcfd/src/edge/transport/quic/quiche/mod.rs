@@ -193,6 +193,8 @@ impl QuicConnection {
         self.inner.lock().unwrap().timed_out
     }
 
+    /// Closes the connection and waits up to `grace_period` for the driver
+    /// task to flush and exit, aborting it if the timeout expires.
     pub(crate) async fn close_and_wait(&mut self, grace_period: Duration) {
         self.close();
         if tokio::time::timeout(grace_period, &mut self.driver)
@@ -245,7 +247,6 @@ pub(crate) async fn drive(
             }
             last_keepalive = std::time::Instant::now();
         }
-        // Flush anything quiche queued (including the initial flight).
         loop {
             let (written, send_information) = {
                 let mut guard = inner.lock().unwrap();
@@ -346,7 +347,6 @@ pub(crate) async fn drive(
             }
         }
 
-        // Wake tasks blocked on streams with fresh data or capacity.
         let mut wake_read = Vec::new();
         let mut wake_write = Vec::new();
         let closed = {

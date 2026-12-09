@@ -226,7 +226,7 @@ async fn handle_quic_tcp(
 
 /// Handles edge-initiated RPC streams: the edge bootstraps the connector's
 /// `CloudflaredServer` interface and calls `updateConfiguration` to push the
-/// remotely-managed tunnel configuration (and UDP session methods, which
+/// remotely managed tunnel configuration (and UDP session methods, which
 /// libcfd answers with an error).
 async fn handle_rpc_stream(
     mut stream: QuicStream,
@@ -310,21 +310,17 @@ async fn drain_unread(stream: QuicStream) {
     loop {
         let result = tokio::time::timeout(DRAIN_TIMEOUT, drain.read(&mut buffer)).await;
         match result {
-            Ok(Ok(bytes_read)) if bytes_read > 0 => {
+            Ok(Ok(0)) => break,
+            Ok(Ok(bytes_read)) => {
                 total = total.saturating_add(bytes_read as u64);
                 if total >= DRAIN_LIMIT {
                     gave_up = true;
                     break;
                 }
             }
-            Ok(Ok(_)) => break, // EOF
-            Ok(Err(_)) => {
+            Ok(Err(_)) | Err(_) => {
                 gave_up = true;
                 break;
-            }
-            Err(_) => {
-                gave_up = true;
-                break; // drain timed out; give up
             }
         }
         read += 1;

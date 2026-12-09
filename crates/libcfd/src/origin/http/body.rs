@@ -5,20 +5,20 @@ use std::task::{Context, Poll};
 
 use futures_util::io::{self, AsyncRead};
 
-/// An incoming HTTP request from the edge.
+/// Incoming HTTP request from the edge.
 #[derive(Debug)]
 pub struct Request {
-    /// The request method.
+    /// HTTP method sent by the edge.
     pub method: http::Method,
-    /// The request target.
+    /// Request target URI as received from the edge.
     pub uri: http::Uri,
-    /// The request headers.
+    /// Request headers forwarded from the edge (internal tunnel headers are stripped).
     pub headers: http::HeaderMap,
-    /// The request body, streamed incrementally from the edge as it
-    /// arrives. Nothing is pre-buffered: readers pull bytes as the edge
-    /// sends them, and a handler may respond before the body is fully
-    /// consumed. Both QUIC and HTTP/2 attempt a bounded drain of unread bytes after sending
-    /// the response to release flow-control credit.
+    /// Request body streamed incrementally from the edge without pre-buffering.
+    ///
+    /// Handlers may respond before consuming the full body; both QUIC and
+    /// HTTP/2 attempt a bounded drain of unread bytes after sending the
+    /// response to release flow-control credit.
     pub body: Body,
 }
 
@@ -48,14 +48,14 @@ impl Request {
     }
 }
 
-/// An HTTP response to send back to the edge.
+/// HTTP response to send back to the edge.
 #[derive(Debug)]
 pub struct Response {
-    /// The response status.
+    /// HTTP status code sent back to the edge.
     pub status: http::StatusCode,
-    /// The response headers.
+    /// Response headers forwarded to the client.
     pub headers: http::HeaderMap,
-    /// The response body.
+    /// Response body streamed back to the edge.
     pub body: Body,
 }
 
@@ -70,10 +70,9 @@ impl Response {
     }
 }
 
-/// A streaming byte body.
+/// Streaming byte body backed by owned bytes or an on-demand reader.
 ///
-/// Backed either by bytes owned in memory or by a reader that produces
-/// chunks on demand. `Body` implements `futures_util::io::AsyncRead`.
+/// Implements `futures_io::AsyncRead`.
 pub struct Body {
     inner: BodyInner,
     size_hint: Option<u64>,

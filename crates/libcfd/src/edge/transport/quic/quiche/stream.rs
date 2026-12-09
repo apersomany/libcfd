@@ -180,7 +180,7 @@ impl AsyncWrite for QuicStream {
                 }
                 Err(error) => return Poll::Ready(Err(stream_error(error))),
             }
-            // Register interest in flow-control capacity for this stream.
+            // Calling stream_writable registers this stream so quiche's writable() iterator will yield it.
             let _ = guard
                 .connection
                 .stream_writable(this.stream_identifier, buffer.len());

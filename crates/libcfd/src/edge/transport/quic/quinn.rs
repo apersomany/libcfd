@@ -114,6 +114,8 @@ impl QuicConnection {
         )
     }
 
+    /// Closes the connection and waits up to `grace_period` for the endpoint
+    /// to go idle.
     pub(crate) async fn close_and_wait(&mut self, grace_period: Duration) {
         self.close();
         let _ = tokio::time::timeout(grace_period, self.endpoint.0.wait_idle()).await;
@@ -148,7 +150,7 @@ fn is_connection_close(error: &quinn::ConnectionError) -> bool {
     )
 }
 
-/// Transport parameters mirroring the quiche configuration cloudflared uses.
+/// QUIC transport parameters matching the quiche backend.
 fn transport_configuration() -> TransportConfig {
     let mut configuration = TransportConfig::default();
     configuration.max_idle_timeout(Some(
@@ -170,8 +172,9 @@ fn transport_configuration() -> TransportConfig {
     configuration
 }
 
-/// Builds a quinn client configuration trusting the system store plus the
-/// Cloudflare origin roots, with an optional user CA appended.
+/// Builds a quinn client configuration using the shared rustls trust store
+/// (system CA PEM bundle, bundled Cloudflare origin roots, bundled
+/// `webpki-roots`, and any extra CA).
 fn client_configuration(ca_certificate_pem: Option<&[u8]>) -> Result<quinn::ClientConfig> {
     let mut tls = tls::tls_client_configuration(ca_certificate_pem)?;
     tls.alpn_protocols = vec![EDGE_ALPN.to_vec()];

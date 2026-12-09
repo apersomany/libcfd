@@ -1,9 +1,9 @@
 //! Trust store assembly shared by the QUIC and HTTP/2 edge transports.
 //!
-//! Loads the first readable system PEM bundle from the paths below, then
-//! appends bundled Cloudflare origin roots and any user-supplied CA. This
-//! does not query a native platform trust store. The quick-tunnel HTTPS API
-//! uses bundled web PKI roots separately.
+//! Loads the first readable system CA PEM bundle from `SYSTEM_CA_PATHS` on
+//! Unix-like systems, then appends bundled Cloudflare origin roots and any
+//! extra CA. Does not query a native platform trust store; the rustls-backed
+//! transports and quick-tunnel creation also load bundled `webpki-roots`.
 
 const SYSTEM_CA_PATHS: &[&str] = &[
     "/etc/ssl/certs/ca-certificates.crt",
@@ -14,7 +14,7 @@ const SYSTEM_CA_PATHS: &[&str] = &[
 /// Bundled Cloudflare origin root certificates.
 pub(crate) const CLOUDFLARE_ORIGIN_CA_PEM: &[u8] = include_bytes!("quic/cloudflare_origin_ca.pem");
 
-/// Loads the first readable system CA bundle, if one exists on disk.
+/// Loads the first readable system CA PEM bundle on Unix-like systems.
 pub(crate) fn system_root_pem() -> Option<Vec<u8>> {
     #[cfg(not(target_os = "windows"))]
     {

@@ -11,31 +11,31 @@ pub const METHOD_UNREGISTER_CONNECTION: u16 = 1;
 /// Method id of `updateLocalConfiguration`.
 pub const METHOD_UPDATE_LOCAL_CONFIGURATION: u16 = 2;
 
-/// The client's connector identity, sent as `ConnectionOptions.client`.
+/// Connector identity sent as `ConnectionOptions.client`.
 #[derive(Debug, Clone, Default)]
 pub struct ClientInformation {
     /// 16-byte connector UUID.
     pub client_identifier: Vec<u8>,
-    /// Feature flags the connector advertises (e.g. `serialized_headers`).
+    /// Feature flags advertised to the edge (for example, `serialized_headers`).
     pub features: Vec<String>,
-    /// The client version string.
+    /// Client version string (for example, `"0.4.0"`).
     pub version: String,
-    /// The client OS/architecture string.
+    /// Operating system and architecture string (for example, `"linux/x86_64"`).
     pub architecture: String,
 }
 
 /// Parameters sent with `registerConnection`.
 #[derive(Debug, Clone, Default)]
 pub struct ConnectionOptions {
-    /// The connector identity advertised to the edge.
+    /// Connector identity advertised to the edge.
     pub client: ClientInformation,
-    /// Raw IP bytes of the local edge-facing address.
+    /// Raw IPv4 (4-byte) or IPv6 (16-byte) bytes sent as `originLocalIp`.
     pub origin_local_ip: Vec<u8>,
     /// Whether to replace an existing connection for the same tunnel.
     pub replace_existing: bool,
-    /// The compression quality to use (0 disables it).
+    /// Compression quality (0 disables compression).
     pub compression_quality: u8,
-    /// How many previous connection attempts this process made.
+    /// Number of prior connection attempts made by this process.
     pub number_previous_attempts: u8,
 }
 
@@ -80,12 +80,12 @@ pub struct ConnectionDetails {
     pub tunnel_is_remotely_managed: bool,
 }
 
-/// The `ConnectionResponse` union.
+/// Outcome of a `registerConnection` RPC call.
 #[derive(Debug, Clone)]
 pub enum ConnectionResponse {
-    /// The edge rejected the registration.
+    /// Registration was rejected by the edge.
     Error(ConnectionError),
-    /// The registration succeeded.
+    /// Registration succeeded.
     Details(ConnectionDetails),
 }
 
@@ -185,7 +185,7 @@ impl<S: crate::io::AsyncStream + Unpin> TunnelClient<S> {
             .await
     }
 
-    /// Calls `unregisterConnection` for the current connection.
+    /// Tells the edge to stop routing traffic to this connection via `unregisterConnection`.
     pub async fn unregister_connection(&mut self) -> Result<()> {
         self.rpc
             .call(
@@ -205,8 +205,8 @@ impl<S: crate::io::AsyncStream + Unpin> TunnelClient<S> {
             .await
     }
 
-    /// Pushes the local configuration to the edge via
-    /// `updateLocalConfiguration` (for locally-managed tunnels).
+    /// Pushes local configuration to the edge via `updateLocalConfiguration`
+    /// for locally managed tunnels.
     pub async fn update_local_configuration(&mut self, configuration: &[u8]) -> Result<()> {
         let configuration = configuration.to_vec();
         self.rpc
@@ -241,11 +241,9 @@ impl<S: crate::io::AsyncStream + Unpin> TunnelClient<S> {
     }
 }
 
-/// Convenience: `ConnectionResponse` with `should_retry` mapped to a typed
-/// result so callers can distinguish retryable failures without parsing
-/// strings.
 impl ConnectionResponse {
-    /// Converts the response into a typed registration result.
+    /// Converts the response into a typed result, mapping `should_retry` to
+    /// [`RegistrationFailure`] so callers do not have to parse error strings.
     pub fn into_result(self) -> std::result::Result<ConnectionDetails, RegistrationFailure> {
         match self {
             Self::Details(details) => Ok(details),

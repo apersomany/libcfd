@@ -1,18 +1,18 @@
 # libcfd
 
-A Rust library port of the Cloudflare Tunnel client. Consumers create tunnels, connect to the edge, and serve origin traffic through their own handlers. Not a CLI or daemon. Its public API is runtime-neutral, but built-in network execution requires a consumer-provided Tokio runtime with I/O and time enabled; consumers own asynchronous origin scheduling.
+A Rust library port of the Cloudflare Tunnel client. Consumers create tunnels, connect to the edge, and serve origin traffic through their own handlers. Not a CLI or daemon. Its public API is runtime-agnostic, but built-in network execution requires a consumer-provided Tokio runtime with I/O and time enabled; consumers own asynchronous origin scheduling.
 
 The `research/cloudflared/` checkout is the behavioral and protocol reference. Treat it as read-only and never copy its source into this workspace; implement behavior independently in Rust.
 
 # Constraints
 
-- Keep the public API async-runtime agnostic; never expose concrete executor types (Tokio, async-std, ...).
+- Keep the public API runtime-agnostic; never expose concrete executor types (Tokio, async-std, ...).
 - Every public future must be `Send`; the public RPC call boundary requires `Send` callbacks and decoded output.
 - Shutdown signals retain ownership through bounded transport cleanup attempts. Cancellation/drop must close connections and abort library-owned tasks, not detach them; consumer-scheduled origin work remains consumer-owned. Do not claim an overall shutdown bound.
 - Credential `Debug` must redact registration secrets; serialization and raw fields remain sensitive.
 - Never use `capnp-rpc` (its futures are not `Send`). Only `libcfd-rpc` may depend on `capnp` crates.
 - Avoid unnecessary payload copies; prefer borrowing, ownership transfer, or shared buffers.
-- Use `tracing` for diagnostics; never initialize a global subscriber. Never log credentials, tunnel tokens, private keys, or request authorization data.
+- Use `tracing` for diagnostics; never initialize a global subscriber. Never log credentials, connector tokens, private keys, or request authorization data.
 - Implement only the smallest surface needed for the task.
 - Prefer safe Rust. If unsafe is unavoidable, isolate it and explain the invariant in a single concise comment.
 - Use `thiserror` errors.

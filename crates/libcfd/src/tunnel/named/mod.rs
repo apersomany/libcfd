@@ -1,4 +1,4 @@
-//! Named tunnel identity loaded from a cloudflared credentials file.
+//! Named tunnel identity loaded from a credentials file or connector token.
 
 use std::path::Path;
 
@@ -9,11 +9,11 @@ use crate::error::{Error, Result};
 
 use super::parse_tunnel_identifier;
 
-/// A named tunnel loaded from a credentials file.
+/// Named tunnel identity loaded from a credentials file or connector token.
 ///
-/// The Serde layout matches cloudflared's credentials file exactly:
-/// `AccountTag`, `TunnelSecret` (standard base64) and `TunnelID` (a UUID
-/// string), with an optional `Endpoint` region override.
+/// The Serde layout matches cloudflared's credentials file:
+/// `AccountTag`, `TunnelSecret` (standard base64), and `TunnelID` (a UUID
+/// string), with an optional `Endpoint` edge region override.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct NamedTunnel {
     /// The account tag that owns the tunnel.
@@ -45,6 +45,11 @@ impl std::fmt::Debug for NamedTunnel {
 
 impl NamedTunnel {
     /// Loads tunnel credentials from a cloudflared credentials file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be read, contains invalid JSON, or
+    /// fails credential validation.
     pub fn from_credentials_file(path: impl AsRef<Path>) -> Result<NamedTunnel> {
         let bytes = std::fs::read(path.as_ref()).map_err(|error| {
             Error::named_tunnel_credentials(format!("failed to read credentials file: {error}"))
@@ -54,15 +59,18 @@ impl NamedTunnel {
         tunnel.validate()
     }
 
-    /// Parses a Cloudflare dashboard connector token into tunnel
-    /// credentials.
+    /// Parses a Cloudflare dashboard connector token into tunnel credentials.
     ///
-    /// The token is what the Zero Trust dashboard shows for
-    /// `cloudflared tunnel run --token`: a standard-base64 JSON payload with
-    /// compact keys `a` (account tag), `s` (secret, base64) and `t` (tunnel
-    /// id), plus an optional `e` endpoint, matching cloudflared's
-    /// `connection.TunnelToken` layout. `Debug` redacts the registration secret;
-    /// raw fields and serialization still contain sensitive credentials.
+    /// Expects the standard-base64 JSON payload shown for
+    /// `cloudflared tunnel run --token`, with keys `a` (account tag), `s`
+    /// (base64 secret), `t` (tunnel id), and an optional `e` endpoint
+    /// (matching cloudflared's `connection.TunnelToken`). `Debug` redacts the
+    /// registration secret; raw fields and serialization still contain it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the token or embedded secret is invalid base64,
+    /// the payload is invalid JSON, or required fields are missing or malformed.
     pub fn from_token(token: &str) -> Result<NamedTunnel> {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(token)

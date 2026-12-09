@@ -1,22 +1,19 @@
 use thiserror::Error;
 
-/// Errors surfaced by the libcfd public API.
-///
-/// The crate-level error composes the per-level `tunnel::Error`,
-/// `edge::Error`, and `origin::Error` types; match on the inner variant
-/// to handle a specific failure.
+/// Top-level error wrapping `tunnel::Error`, `edge::Error`, and
+/// [`origin::Error`](crate::origin::Error).
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// A tunnel identity or the quick tunnel HTTP API failed.
+    /// Tunnel identity or quick tunnel HTTP API failure.
     #[cfg(any_tunnel)]
     #[error(transparent)]
     Tunnel(#[from] crate::tunnel::Error),
-    /// Edge discovery, connection, registration, or serving failed.
+    /// Edge discovery, connection, registration, or serving failure.
     #[cfg(edge_connection)]
     #[error(transparent)]
     Edge(#[from] crate::edge::Error),
-    /// An origin handler or its byte stream failed.
+    /// Origin handler or byte stream failure.
     #[error(transparent)]
     Origin(#[from] crate::origin::Error),
 }

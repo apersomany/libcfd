@@ -1,18 +1,17 @@
 //! An [`HttpOrigin`] adapter that serves HTTP requests through an
 //! [`axum::Router`].
 //!
-//! Only the HTTP path is bridged. Axum's websocket support cannot be
-//! adapted to libcfd's [`StreamOrigin<WebSocketResponder>`](crate::StreamOrigin):
-//! `WebSocketUpgrade::on_upgrade` hands the upgraded connection to a closure that axum drives, so the raw
-//! byte stream is never exposed to the caller, and axum's `WebSocket` type
-//! is message-framed rather than a raw stream. Bridging it would require
-//! reimplementing RFC 6455 framing on top of the message API. Raw TCP
-//! proxying is likewise outside axum's HTTP-only model, so
+//! Only the HTTP path is bridged. Axum's WebSocket support cannot be adapted
+//! to [`StreamOrigin<WebSocketResponder>`](crate::StreamOrigin):
+//! `WebSocketUpgrade::on_upgrade` hands the upgraded connection to a closure
+//! driven by axum, so the raw byte stream is never exposed, and axum's
+//! `WebSocket` type is message-framed rather than a raw stream. Raw TCP
+//! proxying is outside axum's HTTP-only model, so
 //! [`StreamOrigin<TcpResponder>`](crate::StreamOrigin) has no axum adapter.
 //!
-//! This opt-in adapter schedules each router call with `tokio::spawn`, so
-//! dispatch requires an active Tokio runtime. Custom origin implementations
-//! remain responsible for scheduling their own asynchronous work.
+//! This adapter schedules each router call with `tokio::spawn`, so dispatch
+//! requires an active Tokio runtime. Those spawned tasks are consumer-side
+//! work and are not aborted when a tunnel run shuts down or is dropped.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -25,11 +24,12 @@ use futures_util::io::AsyncRead;
 use crate::error::{Error, Result};
 use crate::origin::{Body, HttpOrigin, HttpResponder, Request, Response};
 
-/// Serves HTTP requests through an axum [`Router`](axum::Router).
+/// Serves HTTP requests through an [`axum::Router`].
 ///
-/// The router is cloned per request (axum `Router` is cheaply cloneable).
-/// The `axum-origin` feature gates this adapter so default builds stay
-/// dependency-lean.
+/// Enabled by the `axum-origin` Cargo feature. Each call to
+/// [`HttpOrigin::handle`] clones the router and spawns a Tokio task to serve
+/// the request; those tasks are consumer-side work and are not aborted when a
+/// tunnel run shuts down or is dropped.
 pub struct AxumOrigin {
     router: axum::Router,
 }

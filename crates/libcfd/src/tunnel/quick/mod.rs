@@ -17,7 +17,7 @@ pub const DEFAULT_QUICK_SERVICE_URL: &str = "https://api.trycloudflare.com";
 #[derive(Debug, Clone)]
 pub struct QuickTunnelOptions {
     /// Base URL of the quick tunnel service. Defaults to
-    /// `DEFAULT_QUICK_SERVICE_URL`.
+    /// `"https://api.trycloudflare.com"`.
     pub service_url: String,
     /// HTTP timeout for the creation request.
     pub http_timeout: Duration,
@@ -32,22 +32,23 @@ impl Default for QuickTunnelOptions {
     }
 }
 
-/// A quick tunnel created through the HTTP API.
+/// Quick tunnel created through the trycloudflare.com HTTP API.
 ///
-/// The hostname is the public URL; the account tag, tunnel id and secret are
-/// the credentials used to register with the edge.
+/// `hostname` is the bare public DNS name; call [`QuickTunnel::url`] to
+/// format it with the `https://` scheme. The account tag, tunnel id, and
+/// secret are the credentials used to register with the edge.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct QuickTunnel {
-    /// The tunnel id as a UUID string.
+    /// Tunnel id as a UUID string.
     #[serde(rename = "tunnel_id")]
     pub tunnel_identifier: String,
-    /// The tunnel name assigned by the service.
+    /// Tunnel name assigned by the service.
     pub name: String,
-    /// The public hostname.
+    /// Bare public DNS hostname (for example, `example.trycloudflare.com`).
     pub hostname: String,
-    /// The account tag that owns the tunnel.
+    /// Account tag that owns the tunnel.
     pub account_tag: String,
-    /// The registration secret (sensitive opaque bytes), redacted in `Debug`
+    /// Registration secret (sensitive opaque bytes), redacted in `Debug`
     /// but included in serialization.
     #[serde(rename = "secret", with = "crate::tunnel::secret")]
     pub tunnel_secret: Vec<u8>,
@@ -67,7 +68,7 @@ impl std::fmt::Debug for QuickTunnel {
 }
 
 impl QuickTunnel {
-    /// The public URL of the quick tunnel.
+    /// Public `https://` URL of the quick tunnel.
     pub fn url(&self) -> String {
         if self.hostname.starts_with("https://") {
             self.hostname.clone()
@@ -118,10 +119,10 @@ struct QuickTunnelError {
 
 /// Requests a new quick tunnel from the service.
 ///
-/// This mirrors `cloudflared tunnel --url` with no account: the service
-/// assigns the tunnel and returns its credentials. Requires an active
-/// Tokio runtime with I/O and time enabled. HTTPS verification uses bundled
-/// `webpki-roots`, not the OS trust store or edge `ca_certificate_pem` options.
+/// Mirrors `cloudflared tunnel --url` with no account: the service assigns
+/// the tunnel and returns its credentials. Requires an active Tokio runtime
+/// with I/O and time enabled. HTTPS verification uses bundled `webpki-roots`
+/// only, not the system CA PEM bundle or edge `ca_certificate_pem` options.
 pub async fn create_quick_tunnel(options: &QuickTunnelOptions) -> Result<QuickTunnel> {
     let url = format!("{}/tunnel", options.service_url.trim_end_matches('/'));
     let headers = vec![(

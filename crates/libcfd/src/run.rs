@@ -1,8 +1,8 @@
 //! Top-level orchestration entry points.
 //!
-//! [`run_quick_tunnel`] is the convenience API for a quick tunnel with
-//! an HTTP-only origin over QUIC. The full API is [`EdgeConnector`], which
-//! adds named tunnels, websocket/TCP origins, and HTTP/2 transport.
+//! [`run_quick_tunnel`] runs a quick tunnel with an HTTP-only origin over
+//! QUIC. Use [`EdgeConnector`] for named tunnels, WebSocket and TCP origins,
+//! or HTTP/2 transport.
 
 use std::time::Duration;
 
@@ -11,20 +11,20 @@ use crate::error::Result;
 use crate::origin::{HttpOrigin, Origin};
 use crate::tunnel::{QuickTunnel, Tunnel};
 
-/// Options controlling how a tunnel connects to the edge.
+/// Options for [`run_quick_tunnel`].
 ///
-/// This convenience API always uses QUIC; use [`EdgeConnector`] and
-/// [`EdgeOptions`] to run quick or named tunnels over other transports.
+/// Always uses QUIC; use [`EdgeConnector`] and [`EdgeOptions`] to select
+/// other transports or run named tunnels.
 #[derive(Debug, Clone)]
 pub struct RunOptions {
-    /// Edge region override (`--region`); `None` uses the default SRV lookup.
+    /// Edge region prefix for SRV discovery (for example, `"us"`); `None`
+    /// uses the default `_v2-origintunneld` SRV record.
     pub region: Option<String>,
-    /// PEM-encoded CA certificates appended to the edge's available system
-    /// PEM bundle and bundled Cloudflare origin roots. Does not affect the
-    /// quick-tunnel HTTPS API's bundled web PKI roots.
+    /// Extra PEM-encoded CA certificates to trust for edge connections. See
+    /// [`EdgeOptions::ca_certificate_pem`](crate::EdgeOptions::ca_certificate_pem).
     pub ca_certificate_pem: Option<Vec<u8>>,
     /// JSON configuration pushed to the edge via `updateLocalConfiguration`
-    /// for locally-managed tunnels.
+    /// for locally managed tunnels.
     pub configuration_json: Vec<u8>,
     /// Per-connection establishment timeout.
     pub connect_timeout: Duration,
@@ -58,17 +58,11 @@ impl From<&RunOptions> for EdgeOptions {
     }
 }
 
-/// Runs a quick tunnel: discover the edge, establish a QUIC connection,
-/// register the tunnel, and serve HTTP requests to `origin` until `shutdown`
-/// resolves or the connection cannot be re-established.
+/// Runs a quick tunnel over QUIC, dispatching HTTP requests to `origin`
+/// until `shutdown` resolves or a permanent error occurs.
 ///
-/// On connection loss the tunnel reconnects with exponential backoff, trying
-/// each discovered edge address in turn. Requires an active Tokio runtime
-/// with I/O and time enabled; origin work is scheduled by the consumer.
-/// Shutdown awaits the transport cleanup attempts described by
-/// [`EdgeConnector::run`]; unfinished library-owned serving tasks are aborted
-/// and joined. Dropping this future is not graceful shutdown. Consumer-owned
-/// origin work is not stopped, and completion of every request is not guaranteed.
+/// Requires an active Tokio runtime with I/O and time enabled. Reconnect,
+/// shutdown, and cancellation semantics match [`EdgeConnector::run`].
 pub async fn run_quick_tunnel<O>(
     tunnel: QuickTunnel,
     origin: O,

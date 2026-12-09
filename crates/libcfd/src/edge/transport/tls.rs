@@ -1,10 +1,12 @@
-//! TLS configuration for the HTTP/2 edge connection.
+//! Rustls client configuration shared by the HTTP/2 and QUIC (quinn) edge
+//! transports.
 
 use crate::edge::transport::roots;
 use crate::error::Result;
 
-/// Builds a `rustls::ClientConfig` trusting the system store plus the
-/// Cloudflare origin roots, with an optional user CA appended.
+/// Builds a `rustls::ClientConfig` trusting the system CA PEM bundle (on
+/// Unix-like systems), bundled Cloudflare origin roots, bundled
+/// `webpki-roots`, and any extra CA.
 pub(crate) fn tls_client_configuration(
     ca_certificate_pem: Option<&[u8]>,
 ) -> Result<rustls::ClientConfig> {
@@ -16,7 +18,7 @@ pub(crate) fn tls_client_configuration(
     if let Some(custom_pem) = ca_certificate_pem {
         add_pem_certificates(&mut store, custom_pem);
     }
-    // On systems without /etc/ssl/certs (e.g. macOS, Windows), ensure web PKI roots are available
+    // Always include bundled web PKI roots so verification works on platforms without a system CA PEM bundle.
     #[cfg(any(
         feature = "quick-tunnel",
         feature = "quic-edge-quinn",

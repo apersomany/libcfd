@@ -72,7 +72,7 @@ async fn hostname_resolves(hostname: &str) -> bool {
 
 /// Resolves a hostname to addresses, trying the system resolver first and
 /// falling back to Cloudflare's public DNS-over-HTTPS when the local
-/// resolver fails (e.g. a broken VPN proxy). Test-only: the library always
+/// resolver fails (for example, a broken VPN proxy). Test-only: the library always
 /// uses the system resolver.
 pub async fn resolve_host(hostname: &str) -> Result<Vec<std::net::IpAddr>, String> {
     if let Ok(addresses) = tokio::net::lookup_host((hostname, 0)).await {

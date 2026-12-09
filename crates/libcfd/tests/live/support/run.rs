@@ -412,9 +412,9 @@ pub async fn named_websocket_live_test(
     }
 }
 
-/// Cloudflare exposes a tunnel's `tcp://` ingress route as a websocket
-/// connection, so the run carries a websocket origin handler and the client
-/// speaks websocket frames that carry raw bytes.
+/// Cloudflare exposes a tunnel's `tcp://` ingress route as a WebSocket
+/// connection, so the run carries a WebSocket origin handler and the client
+/// speaks WebSocket frames that carry raw bytes.
 #[cfg(all(feature = "named-tunnel", quic_quinn))]
 pub async fn named_tcp_live_test(transport: Transport, label: &'static str) -> Result<(), String> {
     let _lock = named_session();

@@ -1,4 +1,4 @@
-//! Minimal websocket client for the live tests.
+//! Minimal WebSocket client for the live tests.
 //!
 //! Performs the RFC 6455 handshake, sends one masked text frame, and expects
 //! the tunnel's echo origin to bounce the raw frame bytes back.
@@ -10,7 +10,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Sends a masked text frame and verifies that the echo origin bounces it back.
+/// Completes a WebSocket upgrade to `https://{hostname}{path}`, sends a masked
+/// `"hello"` text frame, and verifies the echo.
 pub async fn websocket_echo_round_trip(hostname: &str, path: &str) -> Result<(), String> {
     let mut stream = super::http::tls_connect(hostname, 443).await?;
 

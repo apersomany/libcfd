@@ -2,16 +2,16 @@ use crate::error::{Result, RpcError};
 use crate::io::{AsyncStream, read_message};
 use crate::rpc_capnp;
 
-/// A minimal Cap'n Proto RPC client for tunnel registration.
+/// Minimal Cap'n Proto RPC client for tunnel registration.
 ///
-/// Implements the exact wire sequence cloudflared uses on its control
-/// stream: bootstrap to obtain the peer's main interface, then
+/// Implements the wire sequence cloudflared uses on its control stream:
+/// bootstrap to obtain the peer's main interface, then
 /// `call`/`return`/`finish` for each registration method. Question ids are
 /// allocated monotonically from 0 and the bootstrapped capability is
 /// tracked as import id 0.
 ///
-/// Capnp message construction and decoding use synchronous helpers so no
-/// non-`Send` capnp state is held across an await. The generic [`call`](Self::call)
+/// Cap'n Proto message construction and decoding use synchronous helpers so
+/// no non-`Send` state crosses an await. The generic [`call`](Self::call)
 /// boundary requires `Send` callbacks and decoded output.
 pub struct RpcClient<S> {
     stream: S,
@@ -175,8 +175,9 @@ impl<S: AsyncStream + Unpin> RpcClient<S> {
         }
     }
 
-    /// Sends `Message::finish` for a resolved or failed question. Capnp-go
-    /// sends `releaseResultCaps: true` when the return was an exception.
+    /// Sends `Message::finish` for a resolved or failed question.
+    ///
+    /// Matches capnp-go by setting `releaseResultCaps` when the return was an exception.
     async fn send_finish(
         &mut self,
         question: u32,
@@ -342,31 +343,31 @@ pub(crate) fn build_exception(question_identifier: u32, reason: &str) -> Vec<u8>
     crate::io::serialize_message(&message)
 }
 
-/// A summary of an incoming RPC message, sufficient for a server to dispatch.
+/// Summary of an incoming RPC message for server-side dispatch.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {
-    /// A bootstrap request for the peer's main interface.
+    /// Bootstrap request for the peer's main interface.
     Bootstrap {
-        /// The question id to answer.
+        /// Question id to answer.
         question_identifier: u32,
     },
-    /// A method call.
+    /// Method call.
     Call {
-        /// The question id to answer.
+        /// Question id to answer.
         question_identifier: u32,
-        /// The called interface.
+        /// Target interface id.
         interface_identifier: u64,
-        /// The called method.
+        /// Target method ordinal.
         method_identifier: u16,
     },
-    /// A finish for a resolved question.
+    /// Finish for a resolved question.
     Finish {
-        /// The question id being released.
+        /// Question id being released.
         question_identifier: u32,
     },
-    /// A capability release.
+    /// Capability release.
     Release,
-    /// Any other message kind (kept so the enum is exhaustive).
+    /// Any Cap'n Proto RPC message kind other than bootstrap, call, finish, or release.
     Other,
 }
 

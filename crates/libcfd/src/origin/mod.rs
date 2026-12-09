@@ -1,14 +1,12 @@
 //! Consumer-provided origin handling.
 //!
-//! A [`HttpOrigin`] receives every HTTP request that arrives from the
-//! Cloudflare edge and produces the response that is sent back. A
-//! [`StreamOrigin`] handles websocket upgrades and raw TCP streams; the
-//! responder type fixes which contract it satisfies. Outcomes form a
-//! hierarchy: [`Response`] (headers plus a one-way body), then
+//! An [`HttpOrigin`] receives HTTP requests arriving from the Cloudflare edge
+//! and produces responses. A [`StreamOrigin`] handles WebSocket upgrades and
+//! raw TCP streams; the responder type fixes which contract it satisfies.
+//! Outcomes form a hierarchy: [`Response`] (headers plus a one-way body),
 //! [`WebSocketConnection`] (a `101` handshake plus a bidirectional
-//! [`Stream`]), then the bare [`Stream`] the transport acknowledges itself.
-//! The request and response types are transport-neutral and
-//! runtime-agnostic.
+//! [`Stream`]), and a raw [`Stream`] that the transport acknowledges itself.
+//! Request and response types are transport-neutral and runtime-agnostic.
 
 mod error;
 pub use error::Error;
@@ -32,9 +30,9 @@ pub use stream::{ReadHalf, Stream, StreamOrigin, WebSocketConnection, WriteHalf}
 
 use std::sync::Arc;
 
-/// The set of origin handlers a tunnel run dispatches to.
+/// Origin handlers a tunnel run dispatches to.
 ///
-/// Every run needs an [`HttpOrigin`]; websocket and TCP stream handlers are
+/// Every run requires an [`HttpOrigin`]; WebSocket and TCP stream handlers are
 /// optional and enabled with [`Origin::with_websocket`] and
 /// [`Origin::with_tcp`].
 #[cfg_attr(not(edge_connection), allow(dead_code))]
@@ -57,7 +55,7 @@ impl Origin {
         }
     }
 
-    /// Adds a websocket handler.
+    /// Adds a WebSocket handler.
     pub fn with_websocket<O>(mut self, websocket: O) -> Self
     where
         O: StreamOrigin<WebSocketResponder> + 'static,

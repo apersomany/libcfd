@@ -1,4 +1,4 @@
-//! Remotely-managed tunnel configuration pushed by the edge.
+//! Remotely managed tunnel configuration pushed by the edge.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -7,24 +7,23 @@ use serde::Deserialize;
 
 use libcfd_rpc::{CloudflaredHandler, UpdateConfigurationResponse};
 
-/// The tunnel configuration the edge pushes for remotely-managed tunnels.
+/// Tunnel configuration pushed by the edge for remotely managed tunnels.
 ///
-/// The ingress rules' hostnames are the public hostnames routed to this
-/// tunnel (the catch-all rule has no hostname); `services` carries each
-/// rule's service in the same order (empty for the catch-all rule), so
-/// consumers can tell an HTTP route from a websocket or `tcp://` route.
+/// Catch-all ingress rules (those without a hostname) are omitted; `hostnames`
+/// and `services` have the same length and corresponding indices, so callers
+/// can tell an HTTP route from a WebSocket or `tcp://` route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteConfiguration {
-    /// The configuration version from the push.
+    /// Configuration version from the push.
     pub version: i32,
     /// Public hostnames routed to this tunnel.
     pub hostnames: Vec<String>,
-    /// The ingress service for each hostname (e.g. `http://127.0.0.1:8080`
-    /// or `tcp://127.0.0.1:5432`); empty for the catch-all rule.
+    /// Ingress service for each hostname in `hostnames` (for example,
+    /// `http://127.0.0.1:8080` or `tcp://127.0.0.1:5432`).
     pub services: Vec<String>,
 }
 
-/// The `CloudflaredHandler` used by both edge transports: applies config
+/// `CloudflaredHandler` used by both edge transports: applies configuration
 /// pushes and forwards them to the consumer callback.
 pub(crate) struct EdgeConfigurationHandler {
     on_configuration: Option<Arc<dyn Fn(RemoteConfiguration) + Send + Sync>>,
@@ -74,8 +73,8 @@ impl CloudflaredHandler for EdgeConfigurationHandler {
     }
 }
 
-/// Parses the edge-pushed config JSON (cloudflared's config format with an
-/// `ingress` list) into the hostnames and services libcfd understands.
+/// Parses edge-pushed configuration JSON (cloudflared's format with an
+/// `ingress` list) into hostnames and services.
 pub(crate) fn parse_remote_configuration(
     version: i32,
     configuration: &[u8],

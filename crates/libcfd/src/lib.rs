@@ -51,10 +51,10 @@
 //!
 //! # Runtime
 //!
-//! The public API exposes no executor types, and every public future is
-//! `Send`. Network operations use Tokio internally, so they must run inside a
-//! Tokio runtime with I/O and time enabled. The library never creates a
-//! runtime itself.
+//! The public API is runtime-agnostic and exposes no executor types, and every
+//! public future is `Send`. Network execution runs on Tokio, so the application
+//! must provide a Tokio runtime with I/O and time enabled; the library never
+//! creates a runtime itself.
 //!
 //! [`HttpOrigin::handle`] and [`StreamOrigin::connect`] are synchronous and
 //! must not block. Respond immediately, or move the single-use responder into
@@ -65,16 +65,17 @@
 //! | Feature | Default | Description |
 //! |---|:---:|---|
 //! | `quick-tunnel` | ✓ | [`QuickTunnel`] and [`create_quick_tunnel`] |
-//! | `named-tunnel` | ✓ | [`NamedTunnel`] |
-//! | `quic-edge` | ✓ | QUIC transport using quinn |
+//! | `named-tunnel` | ✓ | [`NamedTunnel`] from credentials files or connector tokens |
+//! | `quic-edge` | ✓ | QUIC transport (enables `quic-edge-quinn`) |
+//! | `quic-edge-quinn` | ✓ | QUIC transport using quinn (pure-Rust rustls/ring) |
 //! | `h2-edge` | ✓ | HTTP/2 transport |
-//! | `quic-edge-quiche` | | QUIC transport using quiche; replaces quinn when enabled |
+//! | `quic-edge-quiche` | | QUIC transport using quiche (BoringSSL); replaces quinn when enabled |
 //! | `axum-origin` | | `AxumOrigin` adapter for axum routers (HTTP only) |
 //!
 //! [`EdgeConnector`] requires at least one tunnel feature and one transport.
 //! [`Transport::Auto`] falls back from QUIC to HTTP/2 and requires both.
 
-// The edge_connection cfg (any tunnel + any edge transport) is emitted by build.rs; transports compile only with a tunnel feature so every feature combination stays buildable.
+// Transports require a tunnel identity, so build.rs gates edge behind edge_connection.
 #[cfg(edge_connection)]
 pub mod edge;
 mod error;

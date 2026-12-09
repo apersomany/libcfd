@@ -2,9 +2,9 @@
 //!
 //! The edge opens a dedicated RPC stream (prefixed with the RPC protocol
 //! signature) and calls the connector's main interface: `updateConfiguration`
-//! pushes the remotely-managed tunnel configuration (its ingress rules and
-//! therefore its public hostnames), while the UDP session methods manage
-//! QUIC datagram sessions, which libcfd does not support.
+//! pushes the remotely managed tunnel configuration (its ingress rules and
+//! public hostnames), while the UDP session methods manage QUIC datagram
+//! sessions, which libcfd does not support.
 
 use capnp::private::capability::{ClientHook, ParamsHook, ResultsHook};
 use capnp::traits::ImbueMut;
@@ -32,18 +32,18 @@ pub struct UpdateConfigurationResponse {
     pub error: String,
 }
 
-/// The connector's reply to `registerUdpSession`.
+/// Connector's reply to `registerUdpSession`.
 #[derive(Debug, Clone, Default)]
 pub struct RegisterUdpSessionResponse {
-    /// An empty string on success.
+    /// Empty string on success.
     pub error: String,
-    /// Session spans (unused by libcfd).
+    /// Tracing span context bytes returned to the edge.
     pub spans: Vec<u8>,
 }
 
 /// Handlers for the RPC calls the edge makes on the connector.
 pub trait CloudflaredHandler: Send + Sync {
-    /// Applies a remotely-managed configuration push from the edge.
+    /// Applies a remotely managed configuration push from the edge.
     fn update_configuration(
         &self,
         version: i32,
@@ -79,7 +79,7 @@ where
     H: CloudflaredHandler,
 {
     loop {
-        // Capnp reads and reply building stay in this scope so no non-Send capnp state crosses an await (mirroring the RPC client's rule).
+        // Cap'n Proto reads and reply building stay in this scope so no non-Send state crosses an await.
         let reply: Option<Vec<u8>> = {
             let reader = match read_message(stream).await {
                 Ok(reader) => reader,

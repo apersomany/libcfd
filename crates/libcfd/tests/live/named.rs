@@ -5,11 +5,11 @@
 //! See `CONTRIBUTING.md` for opt-in live-test instructions, filters, feature
 //! selection, and prerequisites. The token is normalized into
 //! `tests/state/named_tunnel.json`, loaded through the credentials-file path,
-//! and the edge's remotely-managed configuration supplies the routed hostname
+//! and the edge's remotely managed configuration supplies the routed hostname
 //! used for the public request. The raw token is never stored in generated
 //! state.
 //!
-//! The websocket and TCP tests are independent of the HTTP tests so an
+//! The WebSocket and TCP tests are independent of the HTTP tests so an
 //! unavailable route produces a clear prerequisite failure instead of a
 //! confusing assertion. Live tests must run with `--test-threads=1`.
 

@@ -191,8 +191,8 @@ async fn write_h2_response(mut respond: SendResponse<Bytes>, response: Response)
     Ok(())
 }
 
-/// Writes the response headers for a streaming exchange (websocket, TCP,
-/// control) and returns the write side of the stream.
+/// Sends HTTP/2 response headers with end-of-stream unset and returns the body
+/// send stream.
 fn write_h2_headers(
     respond: &mut SendResponse<Bytes>,
     response: &Response,

@@ -41,7 +41,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 ```
 
-The offline suite needs no network or credentials. Note that `--all-features` selects the quiche QUIC backend; the default-features check covers quinn.
+The offline suite needs no network or credentials. `--all-features` selects the quiche QUIC backend; the default-features check covers quinn.
 
 ## Live tests
 
@@ -54,7 +54,7 @@ cargo test -p libcfd --test live quick:: -- --ignored --test-threads=1
 # Named tunnels; requires NAMED_TUNNEL_TOKEN in the environment
 cargo test -p libcfd --test live named:: -- --ignored --test-threads=1
 
-# quiche backend
+# quiche backend (quick:: or named::)
 cargo test -p libcfd --test live --features quic-edge-quiche \
   quick::live_quick_quic_quiche_serves_http -- --ignored --exact --test-threads=1
 ```

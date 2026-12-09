@@ -19,20 +19,21 @@ pub use quick::{QuickTunnel, QuickTunnelOptions, create_quick_tunnel};
 
 use crate::error::{Error as CrateError, Result};
 
-/// A tunnel identity, containing everything an edge connection needs to
-/// register: the account tag, the tunnel id, and the tunnel secret.
+/// Tunnel identity carrying the account tag, tunnel id, and tunnel secret
+/// required to register with the edge.
 ///
 /// Quick tunnels are created through the HTTP API and carry a public
 /// hostname; named tunnels are provisioned by an administrator and loaded
-/// from a credentials file or token. `Debug` delegates to the identities'
-/// secret-redacting implementations; serialization still contains secrets.
+/// from a credentials file or connector token. `Debug` delegates to the
+/// inner types' secret-redacting implementations; serialization still
+/// contains secrets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Tunnel {
-    /// A tunnel created through the quick tunnel HTTP API.
+    /// Tunnel created through the quick tunnel HTTP API.
     #[cfg(feature = "quick-tunnel")]
     Quick(QuickTunnel),
-    /// A tunnel loaded from a cloudflared credentials file.
+    /// Tunnel loaded from a credentials file or connector token.
     #[cfg(feature = "named-tunnel")]
     Named(NamedTunnel),
 }

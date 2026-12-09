@@ -1,9 +1,9 @@
-//! TLS configuration for the QUIC edge connection.
+//! TLS configuration for the quiche QUIC edge connection.
 //!
-//! quiche 0.29 only ships the BoringSSL backend, so the client context is
-//! built with the `boring` crate: verify the peer against the system trust
-//! store plus the Cloudflare origin roots that cloudflared bundles, with an
-//! optional user CA appended.
+//! quiche 0.29 uses BoringSSL via `boring`. The client context verifies the
+//! peer against the system CA PEM bundle (on Unix-like systems), the bundled
+//! Cloudflare origin roots, and any extra CA in `ca_certificate_pem`; it does
+//! not load bundled `webpki-roots`.
 
 use boring::ssl::{SslContextBuilder, SslMethod, SslVerifyMode};
 use boring::x509::X509;

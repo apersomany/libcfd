@@ -18,7 +18,7 @@ pub enum Error {
     #[cfg(feature = "quick-tunnel")]
     #[error("quick tunnel API request failed: {0}")]
     QuickTunnelRequest(#[source] std::io::Error),
-    /// A named tunnel credentials file could not be loaded or parsed.
+    /// Named tunnel credentials file or connector token could not be loaded or parsed.
     #[cfg(feature = "named-tunnel")]
     #[error("named tunnel credentials error: {0}")]
     NamedTunnelCredentials(String),

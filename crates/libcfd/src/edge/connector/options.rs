@@ -24,31 +24,36 @@ pub enum Transport {
 pub struct EdgeOptions {
     /// Transport selection policy.
     pub transport: Transport,
-    /// Edge region override (`--region`); `None` uses the default SRV lookup.
+    /// Edge region prefix for SRV discovery (for example, `"us"`); `None`
+    /// uses the default `_v2-origintunneld` SRV record.
     pub region: Option<String>,
-    /// Preferred edge IP version: `"4"`, `"6"`, or `"auto"`.
+    /// Preferred edge IP version: `"4"` or `"v4"` for IPv4 only, `"6"` or
+    /// `"v6"` for IPv6 only; `None` or any other value (such as `"auto"`)
+    /// allows both.
     pub edge_ip_version: Option<String>,
-    /// PEM-encoded CA certificates appended to the edge's available system
-    /// PEM bundle and bundled Cloudflare origin roots. Does not affect the
-    /// quick-tunnel HTTPS API's bundled web PKI roots.
+    /// Extra PEM-encoded CA certificates to trust for edge connections, in
+    /// addition to the system bundle and the roots libcfd ships with.
+    ///
+    /// Does not apply to [`create_quick_tunnel`](crate::create_quick_tunnel).
     pub ca_certificate_pem: Option<Vec<u8>>,
     /// JSON configuration pushed to the edge via `updateLocalConfiguration`
-    /// for locally-managed tunnels.
+    /// for locally managed tunnels.
     pub configuration_json: Vec<u8>,
     /// Per-connection establishment timeout.
     pub connect_timeout: Duration,
     /// Base reconnect delay between failed attempts (exponential backoff).
     /// Cloudflared's base is 1 second.
     pub backoff: Duration,
-    /// Timeout budget for transport unregister/drain/close attempts, not an
-    /// overall shutdown deadline. Remaining library-owned serving tasks are
-    /// aborted and joined; completion of every request is not guaranteed.
+    /// How long each shutdown step may take: unregistering, waiting for
+    /// in-flight requests, and closing the connection. It does not bound the
+    /// shutdown as a whole, and requests still running when it expires are
+    /// cut off.
     pub grace_period: Duration,
     /// QUIC failures before `Transport::Auto` falls back to HTTP/2.
     /// Cloudflared's default retry count is 5.
     pub maximum_quic_failures: u8,
-    /// Called with each configuration the edge pushes for a
-    /// remotely-managed tunnel (e.g. the hostnames routed to it).
+    /// Called with each configuration pushed by the edge for a remotely
+    /// managed tunnel (for example, the hostnames routed to it).
     pub on_remote_configuration: Option<Arc<dyn Fn(RemoteConfiguration) + Send + Sync>>,
     /// Called when the connection has successfully registered with the edge.
     pub on_connected: Option<Arc<dyn Fn() + Send + Sync>>,

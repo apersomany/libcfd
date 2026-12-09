@@ -13,7 +13,7 @@ pub mod origins;
 /// Tunnel run scaffolding: start, poll, and shut down a live tunnel.
 pub mod run;
 
-/// Minimal websocket client used to verify websocket routes.
+/// Minimal WebSocket client used to verify WebSocket routes.
 #[cfg(quic_quinn)]
 pub mod websocket;
 

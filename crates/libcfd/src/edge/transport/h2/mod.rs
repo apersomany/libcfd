@@ -2,7 +2,7 @@
 //!
 //! Mirrors cloudflared's `connection/http2.go`: libcfd dials the edge over
 //! TLS (SNI `h2.cftunnel.com`, no ALPN) and acts as the HTTP/2 server; the
-//! edge opens streams toward us. The first edge stream carrying
+//! edge opens streams toward libcfd. The first edge stream carrying
 //! `Cf-Cloudflared-Proxy-Connection-Upgrade: control-stream` hosts the
 //! registration RPC in its body.
 

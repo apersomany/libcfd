@@ -43,22 +43,26 @@ impl EdgeConnector {
         &self.options
     }
 
-    /// Runs the tunnel until `shutdown` resolves or a permanent error
-    /// occurs, reconnecting with exponential backoff on connection loss.
+    /// Runs the tunnel until `shutdown` resolves or a permanent error occurs,
+    /// reconnecting with exponential backoff on connection loss.
     ///
     /// Requires an active Tokio runtime with I/O and time enabled for edge
     /// sockets, timers, and internal tasks. Origin dispatch is synchronous;
-    /// consumers schedule any asynchronous origin work themselves.
+    /// consumers schedule any asynchronous origin work themselves and must
+    /// not block inside handlers.
     ///
-    /// Discovery and establishment are interruptible. Once connected, shutdown
-    /// awaits transport unregister/drain/close attempts with grace-period
-    /// timeouts, then aborts and joins remaining library-owned serving tasks.
-    /// New requests are accepted until the edge answers the unregister, since
-    /// it keeps routing requests to the connection until then.
-    /// This does not guarantee completed requests or an overall shutdown bound;
-    /// synchronous handlers must not block, and consumer-scheduled work remains
-    /// consumer-owned. Dropping this future closes connections and aborts owned
-    /// tasks without graceful unregister/drain.
+    /// # Cancellation
+    ///
+    /// Resolving `shutdown` before a connection is up returns immediately.
+    /// Once connected, libcfd asks the edge to unregister the connection and
+    /// keeps serving until the edge confirms, since the edge routes requests
+    /// to it until then. It then waits for in-flight requests and closes the
+    /// connection. [`EdgeOptions::grace_period`] limits each of these steps;
+    /// the shutdown as a whole has no fixed limit.
+    ///
+    /// Dropping the future closes the connection and stops libcfd's own tasks
+    /// at once, without unregistering. Tasks you spawned for origin work keep
+    /// running either way.
     pub async fn run(
         &self,
         tunnel: Tunnel,
@@ -81,7 +85,7 @@ impl EdgeConnector {
                 quic_failures,
                 self.options.maximum_quic_failures,
             );
-            // A named tunnel's credentials can carry an Endpoint that acts as the region (cloudflared treats region and endpoint interchangeably).
+            // Named tunnel credentials can carry an Endpoint that acts as the edge region.
             let region = self
                 .options
                 .region
@@ -94,7 +98,7 @@ impl EdgeConnector {
             let edges = match discovery {
                 Ok(edges) => edges,
                 Err(error) => {
-                    // Discovery failure is retryable: cloudflared keeps retrying rather than aborting the run.
+                    // Discovery failure is retryable; cloudflared keeps retrying rather than aborting.
                     tracing::warn!("edge discovery failed, retrying: {error}");
                     attempt = attempt.saturating_add(1);
                     let delay = retry_delay(attempt, self.options.backoff);

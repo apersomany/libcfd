@@ -12,9 +12,9 @@ use crate::origin::Response;
 
 /// The header carrying base64-serialized origin user headers.
 pub(crate) const RESPONSE_USER_HEADERS: &str = "cf-cloudflared-response-headers";
-/// The response meta header (Go canonicalizes to `Cf-Cloudflared-Response-Meta`).
+/// Response metadata header (Go canonicalizes to `Cf-Cloudflared-Response-Meta`).
 pub(crate) const RESPONSE_METADATA_HEADER: &str = "cf-cloudflared-response-meta";
-/// The meta value cloudflared sets when the response comes from the origin.
+/// Metadata value cloudflared sets when the response comes from the origin.
 const RESPONSE_METADATA_ORIGIN: &str = r#"{"src":"origin"}"#;
 /// The internal upgrade header used to classify edge-initiated streams.
 pub(crate) const INTERNAL_UPGRADE_HEADER: &str = "cf-cloudflared-proxy-connection-upgrade";
@@ -74,7 +74,7 @@ fn decode_base64(input: &str) -> Result<String, base64::DecodeError> {
 
 /// Builds the HTTP/2 response headers for an origin [`Response`], applying
 /// cloudflared's header rules (content-length passthrough, user-header
-/// serialization, response meta, 101 -> 200 remap).
+/// serialization, and response metadata).
 pub(crate) fn encode_response_headers(response: &Response) -> http::HeaderMap {
     let mut headers = http::HeaderMap::new();
     let mut user_headers: Vec<(String, String)> = Vec::new();

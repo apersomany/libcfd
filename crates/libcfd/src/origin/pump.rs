@@ -1,4 +1,4 @@
-//! Bidirectional byte pumping and websocket handshake helpers.
+//! Bidirectional byte pumping and WebSocket handshake helpers.
 
 use futures_util::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 

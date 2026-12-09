@@ -15,7 +15,8 @@ use crate::error::{Error, Result};
 
 const MAXIMUM_RESPONSE_BYTES: usize = 1024 * 1024;
 
-/// Sends a POST request with an empty body and returns the response body.
+/// Sends a POST request with an empty body and returns the HTTP status code
+/// and decoded response body.
 pub(crate) async fn post_empty(
     url: &str,
     headers: &[(HeaderName, String)],

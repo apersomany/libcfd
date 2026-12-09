@@ -1,9 +1,9 @@
 //! Async adapters over HTTP/2 request and response streams.
 //!
 //! The edge opens HTTP/2 streams toward libcfd (libcfd is the HTTP/2
-//! server). For websocket, TCP and control-stream traffic the stream body is
+//! server). For WebSocket, TCP, and control-stream traffic the stream body is
 //! a raw bidirectional channel, which these adapters expose through the
-//! `futures_io` traits so the RPC client and pumping code can treat it like
+//! `futures-io` traits so the RPC client and pumping code can treat it like
 //! any byte stream.
 
 use std::io;
