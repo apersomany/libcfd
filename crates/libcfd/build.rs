@@ -8,7 +8,7 @@ fn main() {
     for name in [
         "any_tunnel",
         "any_edge",
-        "edge_conn",
+        "edge_connection",
         "quic_any",
         "quic_quinn",
         "quic_quiche",
@@ -23,7 +23,7 @@ fn main() {
         println!("cargo:rustc-cfg=any_edge");
     }
     if tunnel && edge {
-        println!("cargo:rustc-cfg=edge_conn");
+        println!("cargo:rustc-cfg=edge_connection");
     }
     if quic && tunnel {
         println!("cargo:rustc-cfg=quic_any");

@@ -19,7 +19,7 @@ use libcfd::{
 async fn main() -> Result<(), libcfd::Error> {
     tracing_subscriber::fmt::init();
 
-    let app = Router::new()
+    let router = Router::new()
         .route("/", get(|| async { "hello from axum through libcfd!" }))
         .route(
             "/echo",
@@ -42,7 +42,7 @@ async fn main() -> Result<(), libcfd::Error> {
     connector
         .run(
             Tunnel::quick(tunnel),
-            libcfd::Origin::http(AxumOrigin::new(app)),
+            libcfd::Origin::http(AxumOrigin::new(router)),
             shutdown,
         )
         .await

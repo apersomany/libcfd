@@ -36,7 +36,7 @@ impl Request {
     /// Builds the TCP-proxy request the transports hand to a
     /// [`StreamOrigin<TcpResponder>`](crate::StreamOrigin):
     /// the destination host rides in the URI (`http://<host>[:port]`).
-    #[cfg(edge_conn)]
+    #[cfg(edge_connection)]
     pub(crate) fn tcp(host: &str) -> Self {
         let uri = http::Uri::try_from(format!("http://{host}")).unwrap_or_default();
         Self::new(
@@ -127,22 +127,23 @@ impl Body {
 impl AsyncRead for Body {
     fn poll_read(
         mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        context: &mut Context<'_>,
         buffer: &mut [u8],
     ) -> Poll<std::io::Result<usize>> {
         match &mut self.inner {
             BodyInner::Empty => Poll::Ready(Ok(0)),
             BodyInner::Bytes(cursor) => {
-                futures_util::io::AsyncRead::poll_read(Pin::new(&mut *cursor), cx, buffer)
+                futures_util::io::AsyncRead::poll_read(Pin::new(&mut *cursor), context, buffer)
             }
-            BodyInner::Reader(reader) => reader.as_mut().poll_read(cx, buffer),
+            BodyInner::Reader(reader) => reader.as_mut().poll_read(context, buffer),
         }
     }
 }
 
 impl std::fmt::Debug for Body {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Body")
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Body")
             .field("size_hint", &self.size_hint)
             .finish()
     }

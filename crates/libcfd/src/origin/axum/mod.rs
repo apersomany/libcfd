@@ -52,7 +52,7 @@ impl HttpOrigin for AxumOrigin {
         tokio::spawn(async move {
             match serve_router(router, request).await {
                 Ok(response) => respond.send(response),
-                Err(e) => respond.fail(e.to_string()),
+                Err(error) => respond.fail(error.to_string()),
             }
         });
     }
@@ -72,20 +72,20 @@ async fn serve_router(mut router: axum::Router, request: Request) -> Result<Resp
         headers.insert(
             http::header::CONTENT_LENGTH,
             http::HeaderValue::from_str(&size.to_string())
-                .map_err(|e| Error::origin_handler(format!("bad content length: {e}")))?,
+                .map_err(|error| Error::origin_handler(format!("bad content length: {error}")))?,
         );
     }
     let mut axum_request = http::Request::builder()
         .method(method)
         .uri(uri)
         .body(AxumBody::from_stream(BodyReadStream::new(body)))
-        .map_err(|e| Error::origin_handler(format!("failed to build axum request: {e}")))?;
+        .map_err(|error| Error::origin_handler(format!("failed to build axum request: {error}")))?;
     *axum_request.headers_mut() = headers;
 
     // Router::call is infallible; axum converts handler errors into responses.
     let axum_response = tower::Service::call(&mut router, axum_request)
         .await
-        .map_err(|e| Error::origin_handler(format!("axum router failed: {e}")))?;
+        .map_err(|error| Error::origin_handler(format!("axum router failed: {error}")))?;
 
     let (parts, body) = axum_response.into_parts();
     let body = Body::from_reader(AxumBodyReader::new(body.into_data_stream()));
@@ -151,7 +151,7 @@ impl AxumBodyReader {
 impl AsyncRead for AxumBodyReader {
     fn poll_read(
         mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        context: &mut Context<'_>,
         buffer: &mut [u8],
     ) -> Poll<std::io::Result<usize>> {
         loop {
@@ -172,13 +172,13 @@ impl AsyncRead for AxumBodyReader {
                 }
                 self.position = 0;
             }
-            match self.stream.as_mut().poll_next(cx) {
+            match self.stream.as_mut().poll_next(context) {
                 Poll::Ready(Some(Ok(chunk))) => {
                     self.chunk = Some(chunk);
                     self.position = 0;
                 }
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(std::io::Error::other(e)));
+                Poll::Ready(Some(Err(error))) => {
+                    return Poll::Ready(Err(std::io::Error::other(error)));
                 }
                 Poll::Ready(None) => {
                     self.eof = true;
@@ -200,7 +200,7 @@ mod tests {
         origin.handle(request, respond);
         match wait_outcome(receiver).await {
             Ok(response) => response,
-            Err(e) => panic!("origin failed: {e}"),
+            Err(error) => panic!("origin failed: {error}"),
         }
     }
 
@@ -209,14 +209,14 @@ mod tests {
         use axum::Router;
         use axum::routing::{get, post};
 
-        let app = Router::new()
+        let router = Router::new()
             .route("/hello", get(|| async { "hello from axum" }))
             .route(
                 "/echo",
                 post(|body: String| async move { format!("echo:{body}") }),
             );
 
-        let origin = AxumOrigin::new(app);
+        let origin = AxumOrigin::new(router);
 
         let request = Request::new(
             http::Method::GET,

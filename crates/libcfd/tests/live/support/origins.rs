@@ -47,17 +47,21 @@ impl HttpOrigin for PathEchoOrigin {
     }
 }
 
-/// Echoes raw bytes through an in-process duplex: `app_end` loops the bytes
+/// Echoes raw bytes through an in-process duplex: `application_end` loops the bytes
 /// back into the returned stream, which the transport pumps with the edge.
 fn echo_stream() -> Stream {
-    let (mut app_end, libcfd_end) = tokio::io::duplex(64 * 1024);
+    let (mut application_end, libcfd_end) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         let mut buffer = [0u8; 8192];
         loop {
-            match app_end.read(&mut buffer).await {
+            match application_end.read(&mut buffer).await {
                 Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if app_end.write_all(&buffer[..n]).await.is_err() {
+                Ok(bytes_read) => {
+                    if application_end
+                        .write_all(&buffer[..bytes_read])
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -79,7 +83,7 @@ impl StreamOrigin<WebSocketResponder> for WebSocketEchoOrigin {
         let key = request
             .headers
             .get("sec-websocket-key")
-            .and_then(|v| v.to_str().ok())
+            .and_then(|value| value.to_str().ok())
             .unwrap_or("");
         headers.insert(
             http::header::SEC_WEBSOCKET_ACCEPT,

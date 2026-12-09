@@ -74,8 +74,8 @@
 //! [`EdgeConnector`] requires at least one tunnel feature and one transport.
 //! [`Transport::Auto`] falls back from QUIC to HTTP/2 and requires both.
 
-// The edge_conn cfg (any tunnel + any edge transport) is emitted by build.rs; transports compile only with a tunnel feature so every feature combination stays buildable.
-#[cfg(edge_conn)]
+// The edge_connection cfg (any tunnel + any edge transport) is emitted by build.rs; transports compile only with a tunnel feature so every feature combination stays buildable.
+#[cfg(edge_connection)]
 pub mod edge;
 mod error;
 pub mod origin;
@@ -84,7 +84,7 @@ mod run;
 #[cfg(any_tunnel)]
 pub mod tunnel;
 
-#[cfg(edge_conn)]
+#[cfg(edge_connection)]
 pub use edge::{
     EdgeConnector, EdgeOptions, RemoteConfiguration, Transport, default_configuration_json,
 };

@@ -10,7 +10,7 @@ use crate::origin::stream::Stream;
 /// Mirrors cloudflared's `PipeBidirectional`: each direction closes only
 /// its own destination write side when the source ends, and the other
 /// direction keeps pumping until it ends as well.
-#[cfg_attr(not(edge_conn), allow(dead_code))]
+#[cfg_attr(not(edge_connection), allow(dead_code))]
 pub(crate) async fn pump<R, W>(origin: Stream, edge_read: R, edge_write: W)
 where
     R: AsyncRead + Unpin,

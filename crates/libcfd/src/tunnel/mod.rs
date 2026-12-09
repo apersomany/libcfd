@@ -54,9 +54,9 @@ impl Tunnel {
     pub fn account_tag(&self) -> &str {
         match self {
             #[cfg(feature = "quick-tunnel")]
-            Self::Quick(t) => &t.account_tag,
+            Self::Quick(tunnel) => &tunnel.account_tag,
             #[cfg(feature = "named-tunnel")]
-            Self::Named(t) => &t.account_tag,
+            Self::Named(tunnel) => &tunnel.account_tag,
         }
     }
 
@@ -64,9 +64,9 @@ impl Tunnel {
     pub fn tunnel_secret(&self) -> &[u8] {
         match self {
             #[cfg(feature = "quick-tunnel")]
-            Self::Quick(t) => &t.tunnel_secret,
+            Self::Quick(tunnel) => &tunnel.tunnel_secret,
             #[cfg(feature = "named-tunnel")]
-            Self::Named(t) => &t.tunnel_secret,
+            Self::Named(tunnel) => &tunnel.tunnel_secret,
         }
     }
 
@@ -74,9 +74,9 @@ impl Tunnel {
     pub fn tunnel_identifier(&self) -> &str {
         match self {
             #[cfg(feature = "quick-tunnel")]
-            Self::Quick(t) => &t.tunnel_identifier,
+            Self::Quick(tunnel) => &tunnel.tunnel_identifier,
             #[cfg(feature = "named-tunnel")]
-            Self::Named(t) => &t.tunnel_identifier,
+            Self::Named(tunnel) => &tunnel.tunnel_identifier,
         }
     }
 
@@ -89,7 +89,7 @@ impl Tunnel {
     #[cfg(feature = "quick-tunnel")]
     pub fn hostname(&self) -> Option<&str> {
         match self {
-            Self::Quick(t) => Some(&t.hostname),
+            Self::Quick(tunnel) => Some(&tunnel.hostname),
             #[cfg(feature = "named-tunnel")]
             Self::Named(_) => None,
         }
@@ -101,7 +101,7 @@ impl Tunnel {
     pub(crate) fn region_override(&self) -> Option<String> {
         match self {
             #[cfg(feature = "named-tunnel")]
-            Self::Named(t) => t.endpoint.clone(),
+            Self::Named(tunnel) => tunnel.endpoint.clone(),
             #[cfg(feature = "quick-tunnel")]
             Self::Quick(_) => None,
         }
@@ -109,8 +109,9 @@ impl Tunnel {
 }
 
 pub(crate) fn parse_tunnel_identifier(identifier: &str) -> Result<[u8; 16]> {
-    let uuid = uuid::Uuid::parse_str(identifier)
-        .map_err(|e| CrateError::invalid_tunnel_identifier(format!("{identifier:?}: {e}")))?;
+    let uuid = uuid::Uuid::parse_str(identifier).map_err(|error| {
+        CrateError::invalid_tunnel_identifier(format!("{identifier:?}: {error}"))
+    })?;
     Ok(*uuid.as_bytes())
 }
 

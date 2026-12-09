@@ -21,7 +21,7 @@ use super::origins::{PathEchoOrigin, WebSocketEchoOrigin};
 use super::state::StateLock;
 #[cfg(feature = "quick-tunnel")]
 use super::state::quick_tunnel;
-use super::{CONFIG_WAIT, POLL_INTERVAL, POLL_TIMEOUT, SHUTDOWN_TIMEOUT};
+use super::{CONFIGURATION_WAIT, POLL_INTERVAL, POLL_TIMEOUT, SHUTDOWN_TIMEOUT};
 
 /// A running tunnel task plus its shutdown signal.
 pub struct TunnelRun {
@@ -95,9 +95,9 @@ pub async fn poll_public(
                 }
                 tracing::debug!(status = last.status, body = %last.body, "polling tunnel hostname");
             }
-            Err(e) => {
+            Err(error) => {
                 last.status = 0;
-                last.body = format!("https get error: {e}");
+                last.body = format!("https get error: {error}");
             }
         }
         tokio::time::sleep(POLL_INTERVAL).await;
@@ -116,8 +116,8 @@ pub async fn shutdown_bounded(mut run: TunnelRun) -> Result<(), String> {
     let _ = run.shutdown.send(());
     match tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut run.task).await {
         Ok(Ok(Ok(()))) => Ok(()),
-        Ok(Ok(Err(e))) => Err(format!("tunnel run failed during shutdown: {e}")),
-        Ok(Err(e)) => Err(format!("tunnel run task panicked: {e}")),
+        Ok(Ok(Err(error))) => Err(format!("tunnel run failed during shutdown: {error}")),
+        Ok(Err(error)) => Err(format!("tunnel run task panicked: {error}")),
         Err(_) => {
             run.task.abort();
             let _ = run.task.await;
@@ -140,10 +140,10 @@ pub enum QuickAttempt<T = ()> {
 
 /// Runs `attempt`, retrying once with a freshly created tunnel when a
 /// cached quick tunnel fails. Quick tunnels are replaced at most once.
-pub async fn retry_on_stale_cached<T, F, Fut>(mut attempt: F) -> Result<T, String>
+pub async fn retry_on_stale_cached<T, F, Future>(mut attempt: F) -> Result<T, String>
 where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<QuickAttempt<T>, String>>,
+    F: FnMut() -> Future,
+    Future: std::future::Future<Output = Result<QuickAttempt<T>, String>>,
 {
     match attempt().await {
         Ok(QuickAttempt::Success(value)) => Ok(value),
@@ -156,7 +156,7 @@ where
                 "cached quick tunnel failed ({first}); replacement tunnel failed ({second})"
             )),
         },
-        Err(e) => Err(e),
+        Err(error) => Err(error),
     }
 }
 
@@ -190,13 +190,13 @@ async fn attempt_quick_http(
             tracing::info!(%hostname, status = observed.status, "quick tunnel served the origin response");
             Ok(QuickAttempt::Success(()))
         }
-        (Err(e), Ok(())) if session.cached => {
-            tracing::warn!(%hostname, "cached quick tunnel failed: {e}; one fresh tunnel will be created");
+        (Err(error), Ok(())) if session.cached => {
+            tracing::warn!(%hostname, "cached quick tunnel failed: {error}; one fresh tunnel will be created");
             super::state::invalidate_quick();
-            Ok(QuickAttempt::StaleRetry(e))
+            Ok(QuickAttempt::StaleRetry(error))
         }
-        (Err(e), _) => Err(e),
-        (Ok(_), Err(e)) => Err(e),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
     }
 }
 
@@ -216,7 +216,7 @@ pub async fn quick_http_live_test(
 /// Runs one quick-tunnel websocket live attempt and always shuts the run
 /// down.
 #[cfg(feature = "quick-tunnel")]
-async fn attempt_quick_ws(
+async fn attempt_quick_websocket(
     transport: Transport,
     label: &'static str,
 ) -> Result<QuickAttempt, String> {
@@ -228,27 +228,30 @@ async fn attempt_quick_ws(
         transport,
         None,
     );
-    let ws_result = super::ws::websocket_echo_round_trip(&hostname, "/ws").await;
+    let websocket_result = super::websocket::websocket_echo_round_trip(&hostname, "/ws").await;
     let shutdown = shutdown_bounded(run).await;
-    match (ws_result, shutdown) {
+    match (websocket_result, shutdown) {
         (Ok(()), Ok(())) => {
             tracing::info!(%hostname, "quick tunnel served a websocket echo");
             Ok(QuickAttempt::Success(()))
         }
-        (Err(e), Ok(())) if session.cached => {
-            tracing::warn!(%hostname, "cached quick tunnel websocket failed: {e}; one fresh tunnel will be created");
+        (Err(error), Ok(())) if session.cached => {
+            tracing::warn!(%hostname, "cached quick tunnel websocket failed: {error}; one fresh tunnel will be created");
             super::state::invalidate_quick();
-            Ok(QuickAttempt::StaleRetry(e))
+            Ok(QuickAttempt::StaleRetry(error))
         }
-        (Err(e), _) => Err(e),
-        (Ok(_), Err(e)) => Err(e),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
     }
 }
 
 /// Quick tunnel over the given transport with a websocket origin.
 #[cfg(feature = "quick-tunnel")]
-pub async fn quick_ws_live_test(transport: Transport, label: &'static str) -> Result<(), String> {
-    retry_on_stale_cached(|| attempt_quick_ws(transport, label)).await
+pub async fn quick_websocket_live_test(
+    transport: Transport,
+    label: &'static str,
+) -> Result<(), String> {
+    retry_on_stale_cached(|| attempt_quick_websocket(transport, label)).await
 }
 
 /// Collects the routed hostnames and services the edge pushes for a
@@ -307,7 +310,7 @@ impl RemoteHostnames {
     /// a clear prerequisite message when the tunnel is not remotely managed
     /// or has no ingress routes.
     pub async fn first_hostname(&self, run: &TunnelRun) -> Result<String, String> {
-        let deadline = Instant::now() + CONFIG_WAIT;
+        let deadline = Instant::now() + CONFIGURATION_WAIT;
         loop {
             {
                 let names = self.names.lock().expect("hostname collector lock");
@@ -322,7 +325,7 @@ impl RemoteHostnames {
             }
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "no routed hostname arrived within {CONFIG_WAIT:?}; the tunnel must be \
+                    "no routed hostname arrived within {CONFIGURATION_WAIT:?}; the tunnel must be \
                      remotely managed with an ingress route, or the edge rejected the \
                      registration (verify that NAMED_TUNNEL_TOKEN belongs to a live tunnel \
                      the account owns)"
@@ -340,7 +343,7 @@ fn named_tunnel_loaded() -> Result<NamedTunnel, String> {
     let token_tunnel = super::state::named_tunnel_from_token();
     let path = super::state::write_named_credentials(&token_tunnel);
     let loaded = NamedTunnel::from_credentials_file(&path)
-        .map_err(|e| format!("normalized credentials file failed to load: {e}"))?;
+        .map_err(|error| format!("normalized credentials file failed to load: {error}"))?;
     assert_eq!(
         loaded.tunnel_identifier_bytes().unwrap(),
         token_tunnel.tunnel_identifier_bytes().unwrap(),
@@ -384,8 +387,8 @@ async fn attempt_named_http(transport: Transport, label: &'static str) -> Result
             tracing::info!(%hostname, status = observed.status, "named tunnel served the origin response");
             Ok(())
         }
-        (Err(e), _) => Err(e),
-        (Ok(_), Err(e)) => Err(e),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
     }
 }
 
@@ -408,7 +411,10 @@ pub async fn named_http_live_test(transport: Transport, label: &'static str) -> 
 /// clear prerequisite message when the routed hostname does not serve a
 /// websocket echo.
 #[cfg(feature = "named-tunnel")]
-pub async fn named_ws_live_test(transport: Transport, label: &'static str) -> Result<(), String> {
+pub async fn named_websocket_live_test(
+    transport: Transport,
+    label: &'static str,
+) -> Result<(), String> {
     let _lock = named_session().await?;
     let hostnames = RemoteHostnames::new();
     let run = start(
@@ -424,18 +430,18 @@ pub async fn named_ws_live_test(transport: Transport, label: &'static str) -> Re
             return Err(error);
         }
     };
-    let ws_result = super::ws::websocket_echo_round_trip(&hostname, "/ws").await;
+    let websocket_result = super::websocket::websocket_echo_round_trip(&hostname, "/ws").await;
     let shutdown = shutdown_bounded(run).await;
-    match (ws_result, shutdown) {
+    match (websocket_result, shutdown) {
         (Ok(()), Ok(())) => {
             tracing::info!(%hostname, "named tunnel served a websocket echo");
             Ok(())
         }
-        (Err(e), _) => Err(format!(
-            "{e} (the routed hostname {hostname} must serve websockets; configure a \
+        (Err(error), _) => Err(format!(
+            "{error} (the routed hostname {hostname} must serve websockets; configure a \
              websocket-capable route for this tunnel)"
         )),
-        (Ok(_), Err(e)) => Err(e),
+        (Ok(_), Err(error)) => Err(error),
     }
 }
 
@@ -470,17 +476,17 @@ pub async fn named_tcp_live_test(transport: Transport, label: &'static str) -> R
         return Err(error);
     };
     tracing::info!(%hostname, %service, "tcp route discovered from remote configuration");
-    let tcp_result = super::ws::websocket_echo_round_trip(&hostname, "/").await;
+    let tcp_result = super::websocket::websocket_echo_round_trip(&hostname, "/").await;
     let shutdown = shutdown_bounded(run).await;
     match (tcp_result, shutdown) {
         (Ok(()), Ok(())) => {
             tracing::info!(%hostname, "named tunnel served bytes through the tcp route");
             Ok(())
         }
-        (Err(e), _) => Err(format!(
-            "{e} (the tcp route {hostname} must accept websocket connections carrying raw \
+        (Err(error), _) => Err(format!(
+            "{error} (the tcp route {hostname} must accept websocket connections carrying raw \
              tcp bytes)"
         )),
-        (Ok(_), Err(e)) => Err(e),
+        (Ok(_), Err(error)) => Err(error),
     }
 }

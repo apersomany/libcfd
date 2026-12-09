@@ -13,9 +13,9 @@
 
 #![cfg(feature = "quick-tunnel")]
 
-#[cfg(edge_conn)]
-use super::support::{init_logging, run};
-#[cfg(edge_conn)]
+#[cfg(edge_connection)]
+use super::support::{initialize_logging, run};
+#[cfg(edge_connection)]
 use libcfd::Transport;
 
 /// Quick tunnel over the quinn QUIC backend with an HTTP origin: verifies
@@ -25,7 +25,7 @@ use libcfd::Transport;
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn live_quick_quic_quinn_serves_http() {
-    init_logging();
+    initialize_logging();
     run::quick_http_live_test(Transport::Quic, "quick-quinn", "/hello")
         .await
         .expect("quick tunnel over quinn should serve http");
@@ -36,7 +36,7 @@ async fn live_quick_quic_quinn_serves_http() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn live_quick_h2_serves_http() {
-    init_logging();
+    initialize_logging();
     run::quick_http_live_test(Transport::H2, "quick-h2", "/hello")
         .await
         .expect("quick tunnel over http/2 should serve http");
@@ -48,7 +48,7 @@ async fn live_quick_h2_serves_http() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn live_quick_quic_quiche_serves_http() {
-    init_logging();
+    initialize_logging();
     run::quick_http_live_test(Transport::Quic, "quick-quiche", "/hello")
         .await
         .expect("quick tunnel over quiche should serve http");
@@ -60,8 +60,8 @@ async fn live_quick_quic_quiche_serves_http() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn live_quick_quic_quinn_serves_websocket() {
-    init_logging();
-    run::quick_ws_live_test(Transport::Quic, "quick-quinn")
+    initialize_logging();
+    run::quick_websocket_live_test(Transport::Quic, "quick-quinn")
         .await
         .expect("quick tunnel should serve a websocket echo");
 }

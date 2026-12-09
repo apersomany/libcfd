@@ -52,11 +52,13 @@ impl QuicStream {
 
     /// Sends a FIN for the write side.
     pub(crate) fn finish(&self) {
-        let mut g = self.inner.lock().unwrap();
-        if !g.closed {
-            let _ = g.connection.stream_send(self.stream_identifier, &[], true);
+        let mut guard = self.inner.lock().unwrap();
+        if !guard.closed {
+            let _ = guard
+                .connection
+                .stream_send(self.stream_identifier, &[], true);
         }
-        drop(g);
+        drop(guard);
         self.notify.notify_waiters();
     }
 
@@ -99,8 +101,8 @@ fn closed_error() -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionReset, "quic connection closed")
 }
 
-fn stream_error(e: quiche::Error) -> io::Error {
-    match e {
+fn stream_error(error: quiche::Error) -> io::Error {
+    match error {
         quiche::Error::InvalidStreamState(_) => {
             io::Error::new(io::ErrorKind::ConnectionAborted, "stream state error")
         }
@@ -129,8 +131,8 @@ impl AsyncRead for QuicStream {
                 this.notify.notify_waiters();
                 return Poll::Ready(Ok(0));
             }
-            Ok((bytes_read, fin)) => {
-                if fin {
+            Ok((bytes_read, finished)) => {
+                if finished {
                     this.read_eof.store(true, Ordering::Relaxed);
                 }
                 drop(guard);
@@ -151,23 +153,23 @@ impl AsyncRead for QuicStream {
 impl AsyncWrite for QuicStream {
     fn poll_write(
         self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        context: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         {
-            let mut g = this.inner.lock().unwrap();
-            if g.closed {
+            let mut guard = this.inner.lock().unwrap();
+            if guard.closed {
                 return Poll::Ready(Err(closed_error()));
             }
-            match g
+            match guard
                 .connection
                 .stream_send(this.stream_identifier, buffer, false)
             {
-                Ok(n) => {
-                    drop(g);
+                Ok(bytes_written) => {
+                    drop(guard);
                     this.notify.notify_waiters();
-                    return Poll::Ready(Ok(n));
+                    return Poll::Ready(Ok(bytes_written));
                 }
                 Err(quiche::Error::Done) => {}
                 Err(quiche::Error::InvalidStreamState(_)) => {
@@ -176,24 +178,25 @@ impl AsyncWrite for QuicStream {
                         "stream is not open",
                     )));
                 }
-                Err(e) => return Poll::Ready(Err(stream_error(e))),
+                Err(error) => return Poll::Ready(Err(stream_error(error))),
             }
             // Register interest in flow-control capacity for this stream.
-            let _ = g
+            let _ = guard
                 .connection
                 .stream_writable(this.stream_identifier, buffer.len());
-            g.write_wakers
-                .insert(this.stream_identifier, cx.waker().clone());
-            drop(g);
+            guard
+                .write_wakers
+                .insert(this.stream_identifier, context.waker().clone());
+            drop(guard);
             Poll::Pending
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.finish();
         Poll::Ready(Ok(()))
     }

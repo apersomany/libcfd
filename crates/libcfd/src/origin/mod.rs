@@ -22,10 +22,10 @@ pub mod stream;
 
 pub use self::http::body::{Body, Request, Response};
 pub use http::HttpOrigin;
-#[cfg(edge_conn)]
+#[cfg(edge_connection)]
 pub(crate) use pump::pump;
 pub use pump::websocket_accept;
-#[cfg_attr(not(edge_conn), allow(unused_imports))]
+#[cfg_attr(not(edge_connection), allow(unused_imports))]
 pub(crate) use responder::wait_outcome;
 pub use responder::{HttpResponder, StreamResponder, TcpResponder, WebSocketResponder};
 pub use stream::{ReadHalf, Stream, StreamOrigin, WebSocketConnection, WriteHalf};
@@ -37,7 +37,7 @@ use std::sync::Arc;
 /// Every run needs an [`HttpOrigin`]; websocket and TCP stream handlers are
 /// optional and enabled with [`Origin::with_websocket`] and
 /// [`Origin::with_tcp`].
-#[cfg_attr(not(edge_conn), allow(dead_code))]
+#[cfg_attr(not(edge_connection), allow(dead_code))]
 pub struct Origin {
     pub(crate) http: Arc<dyn HttpOrigin>,
     pub(crate) websocket: Option<Arc<dyn StreamOrigin<WebSocketResponder>>>,

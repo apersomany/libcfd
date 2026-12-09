@@ -61,7 +61,7 @@ impl QuicConnection {
         socket.connect(peer).await?;
         let local = socket.local_addr()?;
 
-        let mut configuration = tls::client_config(ca_certificate_pem)?;
+        let mut configuration = tls::client_configuration(ca_certificate_pem)?;
         configuration
             .set_application_protos(&[EDGE_ALPN])
             .map_err(|error| Error::quic(error.to_string()))?;
@@ -78,12 +78,19 @@ impl QuicConnection {
         configuration.set_initial_max_streams_uni(MAXIMUM_INCOMING_STREAMS);
         configuration.set_disable_active_migration(true);
 
-        let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
-        boring::rand::rand_bytes(&mut scid).map_err(|error| Error::tls(error.to_string()))?;
-        let scid = quiche::ConnectionId::from_ref(&scid);
+        let mut source_connection_id = [0u8; quiche::MAX_CONN_ID_LEN];
+        boring::rand::rand_bytes(&mut source_connection_id)
+            .map_err(|error| Error::tls(error.to_string()))?;
+        let source_connection_id = quiche::ConnectionId::from_ref(&source_connection_id);
 
-        let connection = quiche::connect(Some(EDGE_SNI), &scid, local, peer, &mut configuration)
-            .map_err(|error| Error::quic(error.to_string()))?;
+        let connection = quiche::connect(
+            Some(EDGE_SNI),
+            &source_connection_id,
+            local,
+            peer,
+            &mut configuration,
+        )
+        .map_err(|error| Error::quic(error.to_string()))?;
 
         let inner = Arc::new(Mutex::new(Inner {
             connection,
@@ -148,13 +155,14 @@ impl QuicConnection {
         let mut rx = self.sequence_tx.subscribe();
         loop {
             let identifier = {
-                let mut g = self.inner.lock().unwrap();
-                if g.closed {
+                let mut guard = self.inner.lock().unwrap();
+                if guard.closed {
                     return Ok(None);
                 }
-                g.connection
+                guard
+                    .connection
                     .readable()
-                    .find(|identifier| g.accepted.insert(*identifier))
+                    .find(|identifier| guard.accepted.insert(*identifier))
             };
             if let Some(identifier) = identifier {
                 return Ok(Some(QuicStream::new(
@@ -198,20 +206,20 @@ impl QuicConnection {
 
     /// Gracefully closes the connection.
     pub(crate) fn close(&self) {
-        let mut g = self.inner.lock().unwrap();
-        let _ = g.connection.close(true, 0x00, b"");
-        g.closed = true;
-        for w in g.read_wakers.values() {
-            w.wake_by_ref();
+        let mut guard = self.inner.lock().unwrap();
+        let _ = guard.connection.close(true, 0x00, b"");
+        guard.closed = true;
+        for waker in guard.read_wakers.values() {
+            waker.wake_by_ref();
         }
-        for w in g.write_wakers.values() {
-            w.wake_by_ref();
+        for waker in guard.write_wakers.values() {
+            waker.wake_by_ref();
         }
-        g.read_wakers.clear();
-        g.write_wakers.clear();
+        guard.read_wakers.clear();
+        guard.write_wakers.clear();
         self.notify.notify_waiters();
-        let cur = *self.sequence_tx.borrow();
-        let _ = self.sequence_tx.send(cur.wrapping_add(1));
+        let current = *self.sequence_tx.borrow();
+        let _ = self.sequence_tx.send(current.wrapping_add(1));
     }
 }
 
@@ -231,30 +239,30 @@ pub(crate) async fn drive(
     loop {
         // Send a PING each keepalive interval so the edge does not treat the connection as idle (cloudflared's KeepAlivePeriod is 1s).
         if last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
-            let mut g = inner.lock().unwrap();
-            if g.connection.is_established() {
-                let _ = g.connection.send_ack_eliciting();
+            let mut guard = inner.lock().unwrap();
+            if guard.connection.is_established() {
+                let _ = guard.connection.send_ack_eliciting();
             }
             last_keepalive = std::time::Instant::now();
         }
         // Flush anything quiche queued (including the initial flight).
         loop {
             let (written, send_information) = {
-                let mut g = inner.lock().unwrap();
-                match g.connection.send(&mut send_buffer) {
-                    Ok(v) => v,
+                let mut guard = inner.lock().unwrap();
+                match guard.connection.send(&mut send_buffer) {
+                    Ok(packet) => packet,
                     Err(quiche::Error::Done) => break,
-                    Err(e) => {
-                        tracing::debug!(?e, "quiche send error");
+                    Err(error) => {
+                        tracing::debug!(?error, "quiche send error");
                         break;
                     }
                 }
             };
-            if let Err(e) = socket
+            if let Err(error) = socket
                 .send_to(&send_buffer[..written], send_information.to)
                 .await
             {
-                tracing::debug!(?e, "udp send error");
+                tracing::debug!(?error, "udp send error");
                 break;
             }
         }
@@ -264,7 +272,7 @@ pub(crate) async fn drive(
         tokio::pin!(notified);
         let sleep = async {
             match timeout {
-                Some(d) => tokio::time::sleep(d).await,
+                Some(duration) => tokio::time::sleep(duration).await,
                 None => futures_util::future::pending().await,
             }
         };
@@ -321,17 +329,17 @@ pub(crate) async fn drive(
                 match socket.try_recv_from(&mut receive_buffer) {
                     Ok((length, from)) => {
                         let receive_information = quiche::RecvInfo { to, from };
-                        let mut g = inner.lock().unwrap();
-                        if let Err(e) = g
+                        let mut guard = inner.lock().unwrap();
+                        if let Err(error) = guard
                             .connection
                             .recv(&mut receive_buffer[..length], receive_information)
                         {
-                            tracing::trace!(?e, "ignoring unprocessable packet");
+                            tracing::trace!(?error, "ignoring unprocessable packet");
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) => {
-                        tracing::debug!(?e, "udp recv error");
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) => {
+                        tracing::debug!(?error, "udp recv error");
                         break;
                     }
                 }
@@ -435,15 +443,19 @@ mod tests {
         let mut server_tls = SslContextBuilder::new(SslMethod::tls_server()).unwrap();
         server_tls.set_certificate(&certificate.build()).unwrap();
         server_tls.set_private_key(&key).unwrap();
-        let mut server_config =
+        let mut server_configuration =
             quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, server_tls)
                 .unwrap();
-        server_config.set_application_protos(&[EDGE_ALPN]).unwrap();
-        let mut client_config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        server_configuration
+            .set_application_protos(&[EDGE_ALPN])
+            .unwrap();
+        let mut client_configuration = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
         // This peer and its ephemeral certificate exist only inside this test.
-        client_config.verify_peer(false);
-        client_config.set_application_protos(&[EDGE_ALPN]).unwrap();
-        client_config.set_initial_rtt(Duration::from_millis(1));
+        client_configuration.verify_peer(false);
+        client_configuration
+            .set_application_protos(&[EDGE_ALPN])
+            .unwrap();
+        client_configuration.set_initial_rtt(Duration::from_millis(1));
 
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -455,7 +467,7 @@ mod tests {
             &quiche::ConnectionId::from_ref(&[1; 16]),
             local,
             peer,
-            &mut client_config,
+            &mut client_configuration,
         )
         .unwrap();
         let mut server = quiche::accept(
@@ -463,29 +475,29 @@ mod tests {
             None,
             peer,
             local,
-            &mut server_config,
+            &mut server_configuration,
         )
         .unwrap();
         let mut packet = [0; 65535];
         for _ in 0..16 {
-            while let Ok((length, info)) = client.send(&mut packet) {
+            while let Ok((length, send_information)) = client.send(&mut packet) {
                 server
                     .recv(
                         &mut packet[..length],
                         quiche::RecvInfo {
                             from: local,
-                            to: info.to,
+                            to: send_information.to,
                         },
                     )
                     .unwrap();
             }
-            while let Ok((length, info)) = server.send(&mut packet) {
+            while let Ok((length, send_information)) = server.send(&mut packet) {
                 client
                     .recv(
                         &mut packet[..length],
                         quiche::RecvInfo {
                             from: peer,
-                            to: info.to,
+                            to: send_information.to,
                         },
                     )
                     .unwrap();

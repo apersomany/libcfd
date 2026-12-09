@@ -100,23 +100,23 @@ async fn handle_h2_tcp(
         Ok(origin_stream) => origin_stream,
         Err(message) => return write_h2_error(respond, &message).await,
     };
-    let mut ack_headers = http::HeaderMap::new();
+    let mut acknowledgement_headers = http::HeaderMap::new();
     if let Some(key) = parts.headers.get("sec-websocket-key")
         && let Ok(key) = key.to_str()
     {
-        ack_headers.insert("connection", "Upgrade".parse().unwrap());
-        ack_headers.insert("upgrade", "websocket".parse().unwrap());
-        ack_headers.insert(
+        acknowledgement_headers.insert("connection", "Upgrade".parse().unwrap());
+        acknowledgement_headers.insert("upgrade", "websocket".parse().unwrap());
+        acknowledgement_headers.insert(
             "sec-websocket-accept",
             websocket_accept(key).parse().unwrap(),
         );
     }
-    let ack = Response::new(
+    let acknowledgement = Response::new(
         http::StatusCode::SWITCHING_PROTOCOLS,
-        ack_headers,
+        acknowledgement_headers,
         Body::empty(),
     );
-    let send = write_h2_headers(&mut respond, &ack)?;
+    let send = write_h2_headers(&mut respond, &acknowledgement)?;
     pump(
         origin_stream,
         ReceiveStreamReader::new(body),
@@ -144,22 +144,22 @@ async fn handle_h2_configuration(
     let parsed = serde_json::from_slice::<ConfigurationUpdateBody>(&data);
     let response = match parsed {
         Ok(body) => {
-            let configuration =
-                serde_json::to_vec(&body.configuration).map_err(|e| Error::h2(e.to_string()))?;
+            let configuration = serde_json::to_vec(&body.configuration)
+                .map_err(|error| Error::h2(error.to_string()))?;
             shared
                 .configuration_handler
                 .update_configuration(body.version, &configuration)
         }
-        Err(e) => libcfd_rpc::UpdateConfigurationResponse {
+        Err(error) => libcfd_rpc::UpdateConfigurationResponse {
             latest_applied_version: -1,
-            error: format!("config update body is not valid JSON: {e}"),
+            error: format!("config update body is not valid JSON: {error}"),
         },
     };
     let reply = serde_json::to_string(&serde_json::json!({
         "latestAppliedVersion": response.latest_applied_version,
         "err": response.error,
     }))
-    .map_err(|e| Error::h2(e.to_string()))?;
+    .map_err(|error| Error::h2(error.to_string()))?;
     let send = respond
         .send_response(http::Response::new(()), false)
         .map_err(|error| Error::h2(error.to_string()))?;
@@ -204,7 +204,7 @@ fn write_h2_headers(
     *http_response.headers_mut() = encode_response_headers(response);
     respond
         .send_response(http_response, false)
-        .map_err(|e| Error::h2(format!("failed to send response headers: {e}")))
+        .map_err(|error| Error::h2(format!("failed to send response headers: {error}")))
 }
 
 async fn write_h2_error(respond: SendResponse<Bytes>, message: &str) -> Result<()> {

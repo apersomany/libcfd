@@ -57,17 +57,17 @@ impl QuicConnection {
             "[::]:0"
         };
         let mut endpoint = Endpoint::client(local.parse().expect("static bind address"))?;
-        let mut client_config = client_config(ca_certificate_pem)?;
-        client_config.transport_config(Arc::new(transport_config()));
-        endpoint.set_default_client_config(client_config);
+        let mut client_configuration = client_configuration(ca_certificate_pem)?;
+        client_configuration.transport_config(Arc::new(transport_configuration()));
+        endpoint.set_default_client_config(client_configuration);
         let endpoint = OwnedEndpoint(endpoint);
         let connecting = endpoint
             .0
             .connect(peer, EDGE_SNI)
-            .map_err(|e| Error::quic(format!("connect failed: {e}")))?;
+            .map_err(|error| Error::quic(format!("connect failed: {error}")))?;
         let connection = connecting
             .await
-            .map_err(|e| Error::quic(format!("handshake failed: {e}")))?;
+            .map_err(|error| Error::quic(format!("handshake failed: {error}")))?;
         Ok(QuicConnection {
             connection,
             endpoint,
@@ -76,12 +76,12 @@ impl QuicConnection {
 
     /// Opens the control stream (the first client stream, id 0).
     pub(crate) async fn open_control_stream(&self) -> Result<QuicStream> {
-        let (send, recv) = self
+        let (send, receive) = self
             .connection
             .open_bi()
             .await
-            .map_err(|e| Error::quic(format!("open control stream failed: {e}")))?;
-        Ok(QuicStream::new(Some(send), Some(recv)))
+            .map_err(|error| Error::quic(format!("open control stream failed: {error}")))?;
+        Ok(QuicStream::new(Some(send), Some(receive)))
     }
 
     /// Accepts the next data stream opened by the edge, or `None` once the
@@ -90,18 +90,20 @@ impl QuicConnection {
         tokio::select! {
             result = self.connection.accept_bi() => {
                 accept_outcome(result).map(|streams| {
-                    streams.map(|(send, recv)| QuicStream::new(Some(send), Some(recv)))
+                    streams.map(|(send, receive)| QuicStream::new(Some(send), Some(receive)))
                 })
             }
             result = self.connection.accept_uni() => {
-                accept_outcome(result).map(|stream| stream.map(|recv| QuicStream::new(None, Some(recv))))
+                accept_outcome(result).map(|stream| stream.map(|receive| QuicStream::new(None, Some(receive))))
             }
         }
     }
 
     /// The reason the connection closed, if it has.
     pub(crate) fn close_reason(&self) -> Option<String> {
-        self.connection.close_reason().map(|e| e.to_string())
+        self.connection
+            .close_reason()
+            .map(|error| error.to_string())
     }
 
     /// Whether the connection ended with an idle timeout.
@@ -130,8 +132,8 @@ impl QuicConnection {
 fn accept_outcome<T>(result: std::result::Result<T, quinn::ConnectionError>) -> Result<Option<T>> {
     match result {
         Ok(stream) => Ok(Some(stream)),
-        Err(e) if is_connection_close(&e) => Ok(None),
-        Err(e) => Err(Error::quic(format!("accept failed: {e}"))),
+        Err(error) if is_connection_close(&error) => Ok(None),
+        Err(error) => Err(Error::quic(format!("accept failed: {error}"))),
     }
 }
 
@@ -147,7 +149,7 @@ fn is_connection_close(error: &quinn::ConnectionError) -> bool {
 }
 
 /// Transport parameters mirroring the quiche configuration cloudflared uses.
-fn transport_config() -> TransportConfig {
+fn transport_configuration() -> TransportConfig {
     let mut configuration = TransportConfig::default();
     configuration.max_idle_timeout(Some(
         IdleTimeout::try_from(MAXIMUM_IDLE_TIMEOUT).expect("idle timeout fits"),
@@ -168,15 +170,15 @@ fn transport_config() -> TransportConfig {
     configuration
 }
 
-/// Builds a quinn client config trusting the system store plus the
+/// Builds a quinn client configuration trusting the system store plus the
 /// Cloudflare origin roots, with an optional user CA appended.
-fn client_config(ca_certificate_pem: Option<&[u8]>) -> Result<quinn::ClientConfig> {
-    let mut tls = tls::tls_client_config(ca_certificate_pem)?;
+fn client_configuration(ca_certificate_pem: Option<&[u8]>) -> Result<quinn::ClientConfig> {
+    let mut tls = tls::tls_client_configuration(ca_certificate_pem)?;
     tls.alpn_protocols = vec![EDGE_ALPN.to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
-        .map_err(|e| Error::quic(format!("quic tls configuration failed: {e}")))?;
-    let config = quinn::ClientConfig::new(Arc::new(crypto));
-    Ok(config)
+        .map_err(|error| Error::quic(format!("quic tls configuration failed: {error}")))?;
+    let configuration = quinn::ClientConfig::new(Arc::new(crypto));
+    Ok(configuration)
 }
 
 /// A bidirectional handle to a single QUIC stream, shareable across tasks.
@@ -187,15 +189,15 @@ pub(crate) struct QuicStream {
 
 struct StreamHalves {
     send: Mutex<Option<quinn::SendStream>>,
-    recv: Mutex<Option<quinn::RecvStream>>,
+    receive: Mutex<Option<quinn::RecvStream>>,
 }
 
 impl QuicStream {
-    fn new(send: Option<quinn::SendStream>, recv: Option<quinn::RecvStream>) -> Self {
+    fn new(send: Option<quinn::SendStream>, receive: Option<quinn::RecvStream>) -> Self {
         Self {
             halves: Arc::new(StreamHalves {
                 send: Mutex::new(send),
-                recv: Mutex::new(recv),
+                receive: Mutex::new(receive),
             }),
         }
     }
@@ -213,11 +215,11 @@ impl QuicStream {
             return identifier;
         }
         self.halves
-            .recv
+            .receive
             .lock()
             .unwrap()
             .as_ref()
-            .map(|recv| u64::from(recv.id()))
+            .map(|receive| u64::from(receive.id()))
             .unwrap_or_default()
     }
 
@@ -237,8 +239,8 @@ impl QuicStream {
 
     /// Stops reading, releasing the flow-control window for abandoned data.
     pub(crate) fn stop_read(&self) {
-        if let Some(recv) = self.halves.recv.lock().unwrap().as_mut() {
-            let _ = recv.stop(VarInt::from_u32(0));
+        if let Some(receive) = self.halves.receive.lock().unwrap().as_mut() {
+            let _ = receive.stop(VarInt::from_u32(0));
         }
     }
 }
@@ -246,12 +248,12 @@ impl QuicStream {
 impl AsyncRead for QuicStream {
     fn poll_read(
         self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        context: &mut Context<'_>,
         buffer: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        let mut recv = self.halves.recv.lock().unwrap();
-        match recv.as_mut() {
-            Some(recv) => futures_io::AsyncRead::poll_read(Pin::new(recv), cx, buffer),
+        let mut receive = self.halves.receive.lock().unwrap();
+        match receive.as_mut() {
+            Some(receive) => futures_io::AsyncRead::poll_read(Pin::new(receive), context, buffer),
             None => Poll::Ready(Ok(0)),
         }
     }
@@ -260,12 +262,12 @@ impl AsyncRead for QuicStream {
 impl AsyncWrite for QuicStream {
     fn poll_write(
         self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        context: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
         let mut send = self.halves.send.lock().unwrap();
         match send.as_mut() {
-            Some(send) => futures_io::AsyncWrite::poll_write(Pin::new(send), cx, buffer),
+            Some(send) => futures_io::AsyncWrite::poll_write(Pin::new(send), context, buffer),
             None => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "write side is closed",
@@ -273,15 +275,15 @@ impl AsyncWrite for QuicStream {
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut send = self.halves.send.lock().unwrap();
         match send.as_mut() {
-            Some(send) => futures_io::AsyncWrite::poll_flush(Pin::new(send), cx),
+            Some(send) => futures_io::AsyncWrite::poll_flush(Pin::new(send), context),
             None => Poll::Ready(Ok(())),
         }
     }
 
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.finish();
         Poll::Ready(Ok(()))
     }

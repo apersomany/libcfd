@@ -19,7 +19,7 @@ pub async fn websocket_echo_round_trip(hostname: &str, path: &str) -> Result<(),
     let mut stream = super::http::tls_connect(hostname, 443).await?;
 
     let mut key_bytes = [0u8; 16];
-    getrandom::fill(&mut key_bytes).map_err(|e| e.to_string())?;
+    getrandom::fill(&mut key_bytes).map_err(|error| error.to_string())?;
     let key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {hostname}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
@@ -28,16 +28,16 @@ pub async fn websocket_echo_round_trip(hostname: &str, path: &str) -> Result<(),
     stream
         .write_all(request.as_bytes())
         .await
-        .map_err(|e| format!("ws handshake write: {e}"))?;
+        .map_err(|error| format!("ws handshake write: {error}"))?;
 
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     loop {
-        let n = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut byte))
+        let bytes_read = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut byte))
             .await
             .map_err(|_| "ws handshake response timed out".to_string())?
-            .map_err(|e| format!("ws handshake read: {e}"))?;
-        if n == 0 {
+            .map_err(|error| format!("ws handshake read: {error}"))?;
+        if bytes_read == 0 {
             return Err("ws handshake: connection closed before 101".to_string());
         }
         head.push(byte[0]);
@@ -45,8 +45,8 @@ pub async fn websocket_echo_round_trip(hostname: &str, path: &str) -> Result<(),
             break;
         }
     }
-    let head =
-        std::str::from_utf8(&head).map_err(|e| format!("ws handshake response not utf-8: {e}"))?;
+    let head = std::str::from_utf8(&head)
+        .map_err(|error| format!("ws handshake response not utf-8: {error}"))?;
     let status = head
         .lines()
         .next()
@@ -77,42 +77,42 @@ pub async fn websocket_echo_round_trip(hostname: &str, path: &str) -> Result<(),
     mask.copy_from_slice(&key_bytes[..4]);
     let mut frame = vec![0x81, 0x80 | payload.len() as u8];
     frame.extend_from_slice(&mask);
-    for (i, byte) in payload.iter().enumerate() {
-        frame.push(byte ^ mask[i % 4]);
+    for (index, byte) in payload.iter().enumerate() {
+        frame.push(byte ^ mask[index % 4]);
     }
     stream
         .write_all(&frame)
         .await
-        .map_err(|e| format!("ws frame write: {e}"))?;
+        .map_err(|error| format!("ws frame write: {error}"))?;
 
     // The echo origin bounces the exact bytes it received: a masked frame.
     // Collect the full frame (2-byte header + 4-byte mask + payload) and
     // unmask the payload.
     let mut response = Vec::new();
     let mut buffer = [0u8; 256];
-    let full_len = 2 + 4 + payload.len();
+    let full_length = 2 + 4 + payload.len();
     loop {
-        let n = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut buffer))
+        let bytes_read = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut buffer))
             .await
             .map_err(|_| "ws echo timed out".to_string())?
-            .map_err(|e| format!("ws frame read: {e}"))?;
-        if n == 0 {
+            .map_err(|error| format!("ws frame read: {error}"))?;
+        if bytes_read == 0 {
             break;
         }
-        response.extend_from_slice(&buffer[..n]);
-        if response.len() >= full_len {
+        response.extend_from_slice(&buffer[..bytes_read]);
+        if response.len() >= full_length {
             break;
         }
     }
-    if response.len() < full_len || response[0] & 0x0f != 1 {
+    if response.len() < full_length || response[0] & 0x0f != 1 {
         return Err(format!("ws echo: no text frame received ({response:?})"));
     }
     if (response[1] & 0x7f) as usize != payload.len() {
         return Err(format!("ws echo: unexpected frame length in {response:?}"));
     }
     let mut echoed = Vec::with_capacity(payload.len());
-    for (i, byte) in response[6..full_len].iter().enumerate() {
-        echoed.push(byte ^ mask[i % 4]);
+    for (index, byte) in response[6..full_length].iter().enumerate() {
+        echoed.push(byte ^ mask[index % 4]);
     }
     if echoed != payload {
         return Err(format!(
@@ -132,22 +132,22 @@ pub async fn tcp_echo_round_trip(hostname: &str, port: u16) -> Result<(), String
         .ok_or_else(|| format!("no address for {hostname}"))?;
     let mut stream = tokio::net::TcpStream::connect((address, port))
         .await
-        .map_err(|e| format!("tcp connect {address}:{port}: {e}"))?;
+        .map_err(|error| format!("tcp connect {address}:{port}: {error}"))?;
 
     let probe = b"hello-tcp";
     stream
         .write_all(probe)
         .await
-        .map_err(|e| format!("tcp probe write: {e}"))?;
+        .map_err(|error| format!("tcp probe write: {error}"))?;
     let mut echoed = [0u8; 32];
-    let n = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut echoed))
+    let bytes_read = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut echoed))
         .await
         .map_err(|_| "tcp echo timed out".to_string())?
-        .map_err(|e| format!("tcp echo read: {e}"))?;
-    if &echoed[..n] != probe {
+        .map_err(|error| format!("tcp echo read: {error}"))?;
+    if &echoed[..bytes_read] != probe {
         return Err(format!(
             "tcp echo: got {:?}, expected {probe:?}",
-            &echoed[..n]
+            &echoed[..bytes_read]
         ));
     }
     Ok(())

@@ -100,7 +100,7 @@ async fn run_quic(
     } = parameters;
     // cloudflared sends the edge address as the QUIC `originLocalIp`.
     let registration_options = RegistrationOptions {
-        origin_local_ip: control::peer_ip_bytes(&edge),
+        origin_local_ip: control::socket_ip_bytes(&edge),
         number_previous_attempts: attempt.min(u8::MAX as u32) as u8,
         ..Default::default()
     };
@@ -177,7 +177,7 @@ async fn run_quic(
         None => Ok(()),
         Some(Ok(())) if shutdown.is_fired() => Ok(()),
         Some(Ok(())) => Err(Error::quic("serve loop ended unexpectedly")),
-        Some(Err(e)) => Err(e),
+        Some(Err(error)) => Err(error),
     };
     ServeAttempt {
         result,
@@ -244,7 +244,7 @@ async fn run_h2(connection: Box<H2EdgeConnection>, parameters: EdgeRunParameters
     let result = match serve_result {
         Ok(()) if shutdown.is_fired() => Ok(()),
         Ok(()) => Err(Error::h2("edge closed the connection")),
-        Err(e) => Err(e),
+        Err(error) => Err(error),
     };
     ServeAttempt {
         result,

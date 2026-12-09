@@ -15,9 +15,9 @@
 
 #![cfg(feature = "named-tunnel")]
 
-#[cfg(edge_conn)]
-use super::support::{init_logging, run};
-#[cfg(edge_conn)]
+#[cfg(edge_connection)]
+use super::support::{initialize_logging, run};
+#[cfg(edge_connection)]
 use libcfd::Transport;
 
 /// Named tunnel over the quinn QUIC backend with a remotely-managed
@@ -27,8 +27,8 @@ use libcfd::Transport;
 #[cfg(quic_quinn)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
-async fn live_named_quic_quinn_remote_config_serves_http() {
-    init_logging();
+async fn live_named_quic_quinn_remote_configuration_serves_http() {
+    initialize_logging();
     run::named_http_live_test(Transport::Quic, "named-quinn")
         .await
         .expect("named tunnel over quinn should serve http");
@@ -38,8 +38,8 @@ async fn live_named_quic_quinn_remote_config_serves_http() {
 #[cfg(feature = "h2-edge")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
-async fn live_named_h2_remote_config_serves_http() {
-    init_logging();
+async fn live_named_h2_remote_configuration_serves_http() {
+    initialize_logging();
     run::named_http_live_test(Transport::H2, "named-h2")
         .await
         .expect("named tunnel over http/2 should serve http");
@@ -49,8 +49,8 @@ async fn live_named_h2_remote_config_serves_http() {
 #[cfg(quic_quiche)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
-async fn live_named_quic_quiche_remote_config_serves_http() {
-    init_logging();
+async fn live_named_quic_quiche_remote_configuration_serves_http() {
+    initialize_logging();
     run::named_http_live_test(Transport::Quic, "named-quiche")
         .await
         .expect("named tunnel over quiche should serve http");
@@ -62,8 +62,8 @@ async fn live_named_quic_quiche_remote_config_serves_http() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn live_named_quic_quinn_websocket() {
-    init_logging();
-    run::named_ws_live_test(Transport::Quic, "named-quinn")
+    initialize_logging();
+    run::named_websocket_live_test(Transport::Quic, "named-quinn")
         .await
         .expect("named tunnel should serve a websocket echo");
 }
@@ -76,7 +76,7 @@ async fn live_named_quic_quinn_websocket() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn live_named_quic_quinn_tcp() {
-    init_logging();
+    initialize_logging();
     run::named_tcp_live_test(Transport::Quic, "named-quinn")
         .await
         .expect("named tunnel should serve bytes through its tcp route");

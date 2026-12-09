@@ -55,8 +55,9 @@ pub struct EdgeOptions {
 }
 
 impl std::fmt::Debug for EdgeOptions {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EdgeOptions")
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EdgeOptions")
             .field("transport", &self.transport)
             .field("region", &self.region)
             .field("edge_ip_version", &self.edge_ip_version)

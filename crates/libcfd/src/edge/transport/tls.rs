@@ -5,7 +5,9 @@ use crate::error::Result;
 
 /// Builds a `rustls::ClientConfig` trusting the system store plus the
 /// Cloudflare origin roots, with an optional user CA appended.
-pub(crate) fn tls_client_config(ca_certificate_pem: Option<&[u8]>) -> Result<rustls::ClientConfig> {
+pub(crate) fn tls_client_configuration(
+    ca_certificate_pem: Option<&[u8]>,
+) -> Result<rustls::ClientConfig> {
     let mut store = rustls::RootCertStore::empty();
     if let Some(system_pem) = roots::system_root_pem() {
         add_pem_certificates(&mut store, &system_pem);

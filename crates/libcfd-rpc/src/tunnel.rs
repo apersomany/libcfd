@@ -49,8 +49,9 @@ pub struct TunnelAuthentication {
 }
 
 impl std::fmt::Debug for TunnelAuthentication {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TunnelAuthentication")
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TunnelAuthentication")
             .field("account_tag", &self.account_tag)
             .field("tunnel_secret", &"[REDACTED]")
             .finish()
@@ -128,28 +129,28 @@ impl<S: crate::io::AsyncStream + Unpin> TunnelClient<S> {
                         .init_content()
                         .init_as::<tunnelrpc_capnp::registration_server::register_connection_params::Builder>();
                     {
-                        let mut a = parameters.reborrow().init_auth();
-                        a.set_account_tag(&authentication.account_tag);
-                        a.set_tunnel_secret(&authentication.tunnel_secret);
+                        let mut authentication_builder = parameters.reborrow().init_auth();
+                        authentication_builder.set_account_tag(&authentication.account_tag);
+                        authentication_builder.set_tunnel_secret(&authentication.tunnel_secret);
                     }
                     parameters.set_tunnel_id(&tunnel_identifier);
                     parameters.set_conn_index(connection_index);
                     {
-                        let mut o = parameters.reborrow().init_options();
-                        let mut c = o.reborrow().init_client();
-                        c.set_client_id(&options.client.client_identifier);
-                        let mut features = c
+                        let mut options_builder = parameters.reborrow().init_options();
+                        let mut client_builder = options_builder.reborrow().init_client();
+                        client_builder.set_client_id(&options.client.client_identifier);
+                        let mut features = client_builder
                             .reborrow()
                             .init_features(options.client.features.len() as u32);
-                        for (i, f) in options.client.features.iter().enumerate() {
-                            features.set(i as u32, f);
+                        for (index, feature) in options.client.features.iter().enumerate() {
+                            features.set(index as u32, feature);
                         }
-                        c.set_version(&options.client.version);
-                        c.set_arch(&options.client.architecture);
-                        o.set_origin_local_ip(&options.origin_local_ip);
-                        o.set_replace_existing(options.replace_existing);
-                        o.set_compression_quality(options.compression_quality);
-                        o.set_num_previous_attempts(options.number_previous_attempts);
+                        client_builder.set_version(&options.client.version);
+                        client_builder.set_arch(&options.client.architecture);
+                        options_builder.set_origin_local_ip(&options.origin_local_ip);
+                        options_builder.set_replace_existing(options.replace_existing);
+                        options_builder.set_compression_quality(options.compression_quality);
+                        options_builder.set_num_previous_attempts(options.number_previous_attempts);
                     }
                     payload.reborrow().init_cap_table(0);
                     Ok(())
@@ -160,20 +161,21 @@ impl<S: crate::io::AsyncStream + Unpin> TunnelClient<S> {
                         .get_content()
                         .get_as::<tunnelrpc_capnp::registration_server::register_connection_results::Reader<'_>>()?;
                     let connection_response = results_reader.reborrow().get_result()?;
-                    match connection_response.reborrow().get_result().which()? {                        tunnelrpc_capnp::connection_response::result::Error(e) => {
-                            let e = e?;
+                    match connection_response.reborrow().get_result().which()? {
+                        tunnelrpc_capnp::connection_response::result::Error(error) => {
+                            let error = error?;
                             Ok(ConnectionResponse::Error(ConnectionError {
-                                cause: e.get_cause()?.to_str()?.to_string(),
-                                retry_after: e.get_retry_after(),
-                                should_retry: e.get_should_retry(),
+                                cause: error.get_cause()?.to_str()?.to_string(),
+                                retry_after: error.get_retry_after(),
+                                should_retry: error.get_should_retry(),
                             }))
                         }
-                        tunnelrpc_capnp::connection_response::result::ConnectionDetails(d) => {
-                            let d = d?;
+                        tunnelrpc_capnp::connection_response::result::ConnectionDetails(details) => {
+                            let details = details?;
                             Ok(ConnectionResponse::Details(ConnectionDetails {
-                                uuid: d.get_uuid()?.to_vec(),
-                                location_name: d.get_location_name()?.to_str()?.to_string(),
-                                tunnel_is_remotely_managed: d
+                                uuid: details.get_uuid()?.to_vec(),
+                                location_name: details.get_location_name()?.to_str()?.to_string(),
+                                tunnel_is_remotely_managed: details
                                     .get_tunnel_is_remotely_managed(),
                             }))
                         }
@@ -246,8 +248,8 @@ impl ConnectionResponse {
     /// Converts the response into a typed registration result.
     pub fn into_result(self) -> std::result::Result<ConnectionDetails, RegistrationFailure> {
         match self {
-            Self::Details(d) => Ok(d),
-            Self::Error(e) => Err(RegistrationFailure::from(e)),
+            Self::Details(details) => Ok(details),
+            Self::Error(error) => Err(RegistrationFailure::from(error)),
         }
     }
 }
@@ -268,28 +270,28 @@ pub enum RegistrationFailure {
 }
 
 impl From<ConnectionError> for RegistrationFailure {
-    fn from(e: ConnectionError) -> Self {
-        if e.should_retry {
+    fn from(error: ConnectionError) -> Self {
+        if error.should_retry {
             Self::Retryable {
-                cause: e.cause,
-                retry_after: e.retry_after,
+                cause: error.cause,
+                retry_after: error.retry_after,
             }
         } else {
-            Self::Permanent(e.cause)
+            Self::Permanent(error.cause)
         }
     }
 }
 
 impl std::fmt::Display for RegistrationFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Retryable { cause, retry_after } => {
                 write!(
-                    f,
+                    formatter,
                     "retryable registration failure ({cause}, retry after {retry_after}ns)"
                 )
             }
-            Self::Permanent(cause) => write!(f, "permanent registration failure: {cause}"),
+            Self::Permanent(cause) => write!(formatter, "permanent registration failure: {cause}"),
         }
     }
 }

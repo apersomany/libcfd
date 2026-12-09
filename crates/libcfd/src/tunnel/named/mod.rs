@@ -32,8 +32,9 @@ pub struct NamedTunnel {
 }
 
 impl std::fmt::Debug for NamedTunnel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NamedTunnel")
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NamedTunnel")
             .field("account_tag", &self.account_tag)
             .field("tunnel_identifier", &self.tunnel_identifier)
             .field("endpoint", &self.endpoint)

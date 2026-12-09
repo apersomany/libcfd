@@ -28,8 +28,8 @@ use crate::tunnel::Tunnel;
 
 pub(crate) use crate::origin::websocket_accept;
 pub(crate) use headers::{
-    CONFIGURATION_UPDATE, CONTROL_STREAM_UPGRADE, INTERNAL_TCP_SRC_HEADER, INTERNAL_UPGRADE_HEADER,
-    WEBSOCKET_UPGRADE,
+    CONFIGURATION_UPDATE, CONTROL_STREAM_UPGRADE, INTERNAL_TCP_SOURCE_HEADER,
+    INTERNAL_UPGRADE_HEADER, WEBSOCKET_UPGRADE,
 };
 
 type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
@@ -64,11 +64,11 @@ impl H2EdgeConnection {
         peer: SocketAddr,
         ca_certificate_pem: Option<&[u8]>,
     ) -> Result<H2EdgeConnection> {
-        let configuration = tls::tls_client_config(ca_certificate_pem)?;
+        let configuration = tls::tls_client_configuration(ca_certificate_pem)?;
         let connector = tokio_rustls::TlsConnector::from(Arc::new(configuration));
 
         let tcp = TcpStream::connect(peer).await?;
-        let local_ip = control::peer_ip_bytes(&tcp.local_addr()?);
+        let local_ip = control::socket_ip_bytes(&tcp.local_addr()?);
         let server_name = rustls_pki_types::ServerName::try_from(EDGE_H2_SNI.to_string())
             .map_err(|error| Error::h2(format!("invalid edge sni: {error}")))?;
         let tls = connector
@@ -132,8 +132,8 @@ impl H2EdgeConnection {
                                 });
                             }
                         }
-                        Some(Err(e)) => {
-                            break Err(Error::h2(format!("connection error: {e}")));
+                        Some(Err(error)) => {
+                            break Err(Error::h2(format!("connection error: {error}")));
                         }
                         None => {
                             break Ok(());
@@ -144,8 +144,8 @@ impl H2EdgeConnection {
                     registration_done = true;
                     match result {
                         Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            break Err(e);
+                        Ok(Err(error)) => {
+                            break Err(error);
                         }
                         Err(_) => {
                             break Err(Error::h2("control stream ended before registration"));
@@ -189,7 +189,7 @@ impl H2EdgeConnection {
             let _ = tokio::time::timeout(shared.grace_period, async {
                 tokio::select! {
                     _ = &mut drain => {}
-                    _ = std::future::poll_fn(|cx| self.connection.poll_closed(cx)) => {}
+                    _ = std::future::poll_fn(|context| self.connection.poll_closed(context)) => {}
                 }
             })
             .await;
@@ -221,14 +221,14 @@ enum StreamType {
 fn classify(headers: &http::HeaderMap) -> StreamType {
     let upgrade = headers
         .get(INTERNAL_UPGRADE_HEADER)
-        .and_then(|v| v.to_str().ok())
+        .and_then(|value| value.to_str().ok())
         .unwrap_or("");
     match upgrade {
         CONFIGURATION_UPDATE => return StreamType::Configuration,
         WEBSOCKET_UPGRADE => return StreamType::Websocket,
         _ => {}
     }
-    if headers.contains_key(INTERNAL_TCP_SRC_HEADER) {
+    if headers.contains_key(INTERNAL_TCP_SOURCE_HEADER) {
         return StreamType::Tcp;
     }
     if upgrade == CONTROL_STREAM_UPGRADE {
@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn classifies_tcp() {
         let mut headers = headers();
-        headers.insert(INTERNAL_TCP_SRC_HEADER, "127.0.0.1".parse().unwrap());
+        headers.insert(INTERNAL_TCP_SOURCE_HEADER, "127.0.0.1".parse().unwrap());
         assert_eq!(classify(&headers), StreamType::Tcp);
     }
 

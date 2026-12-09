@@ -44,7 +44,7 @@ fn tunnel_client_registers_with_mock_edge() {
     futures::executor::block_on(async {
         let (client_stream, server_stream) = client_stream();
 
-        let client_fut = async move {
+        let client_future = async move {
             let rpc = RpcClient::new(client_stream);
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
@@ -58,11 +58,12 @@ fn tunnel_client_registers_with_mock_edge() {
                 .await
                 .unwrap()
         };
-        let server_fut = async move { serve_mock(server_stream).await };
+        let server_future = async move { serve_mock(server_stream).await };
 
-        let (client_res, (received, decoded)) = futures::future::join(client_fut, server_fut).await;
+        let (client_result, (received, decoded)) =
+            futures::future::join(client_future, server_future).await;
 
-        match client_res {
+        match client_result {
             ConnectionResponse::Details(details) => {
                 assert_eq!(details.uuid, (1..=16).collect::<Vec<u8>>());
                 assert_eq!(details.location_name, "lhr");
@@ -117,7 +118,7 @@ fn tunnel_client_permanent_registration_failure_is_typed() {
     futures::executor::block_on(async {
         let (client_stream, server_stream) = client_stream();
 
-        let client_fut = async move {
+        let client_future = async move {
             let rpc = RpcClient::new(client_stream);
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
@@ -131,11 +132,11 @@ fn tunnel_client_permanent_registration_failure_is_typed() {
                 .await
                 .unwrap()
         };
-        let server_fut =
+        let server_future =
             async move { serve_mock_register_error(server_stream, "EDUPCONN", 0, false).await };
 
-        let (client_res, _received) = futures::future::join(client_fut, server_fut).await;
-        let failure = client_res.into_result().unwrap_err();
+        let (client_result, _received) = futures::future::join(client_future, server_future).await;
+        let failure = client_result.into_result().unwrap_err();
         match failure {
             RegistrationFailure::Permanent(cause) => assert_eq!(cause, "EDUPCONN"),
             other => panic!("expected permanent EDUPCONN, got {other:?}"),
@@ -148,7 +149,7 @@ fn tunnel_client_retryable_registration_failure_is_typed() {
     futures::executor::block_on(async {
         let (client_stream, server_stream) = client_stream();
 
-        let client_fut = async move {
+        let client_future = async move {
             let rpc = RpcClient::new(client_stream);
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
@@ -162,12 +163,12 @@ fn tunnel_client_retryable_registration_failure_is_typed() {
                 .await
                 .unwrap()
         };
-        let server_fut = async move {
+        let server_future = async move {
             serve_mock_register_error(server_stream, "UPSTREAM", 5_000_000_000, true).await
         };
 
-        let (client_res, _received) = futures::future::join(client_fut, server_fut).await;
-        let failure = client_res.into_result().unwrap_err();
+        let (client_result, _received) = futures::future::join(client_future, server_future).await;
+        let failure = client_result.into_result().unwrap_err();
         match failure {
             RegistrationFailure::Retryable { cause, retry_after } => {
                 assert_eq!(cause, "UPSTREAM");
@@ -183,7 +184,7 @@ fn tunnel_client_remote_exception_becomes_typed_error() {
     futures::executor::block_on(async {
         let (client_stream, server_stream) = client_stream();
 
-        let client_fut = async move {
+        let client_future = async move {
             let rpc = RpcClient::new(client_stream);
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
@@ -196,10 +197,10 @@ fn tunnel_client_remote_exception_becomes_typed_error() {
                 )
                 .await
         };
-        let server_fut = async move { serve_mock_exception(server_stream, "boom").await };
+        let server_future = async move { serve_mock_exception(server_stream, "boom").await };
 
-        let (client_res, _received) = futures::future::join(client_fut, server_fut).await;
-        match client_res {
+        let (client_result, _received) = futures::future::join(client_future, server_future).await;
+        match client_result {
             Err(libcfd_rpc::RpcError::RemoteCall(reason)) => assert_eq!(reason, "boom"),
             other => panic!("expected remote call error, got {other:?}"),
         }
@@ -211,16 +212,16 @@ fn tunnel_client_bootstrap_exception_becomes_typed_error() {
     futures::executor::block_on(async {
         let (client_stream, server_stream) = client_stream();
 
-        let client_fut = async move {
+        let client_future = async move {
             let rpc = RpcClient::new(client_stream);
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await
         };
-        let server_fut =
+        let server_future =
             async move { serve_mock_bootstrap_exception(server_stream, "denied").await };
 
-        let (client_res, _received) = futures::future::join(client_fut, server_fut).await;
-        match client_res {
+        let (client_result, _received) = futures::future::join(client_future, server_future).await;
+        match client_result {
             Err(libcfd_rpc::RpcError::RemoteCall(reason)) => assert_eq!(reason, "denied"),
             other => panic!("expected remote call error, got {other:?}"),
         }
@@ -232,7 +233,7 @@ fn tunnel_client_wrong_answer_identifier_fails_safely() {
     futures::executor::block_on(async {
         let (client_stream, server_stream) = client_stream();
 
-        let client_fut = async move {
+        let client_future = async move {
             let rpc = RpcClient::new(client_stream);
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
@@ -245,10 +246,10 @@ fn tunnel_client_wrong_answer_identifier_fails_safely() {
                 )
                 .await
         };
-        let server_fut = async move { serve_mock_wrong_answer(server_stream).await };
+        let server_future = async move { serve_mock_wrong_answer(server_stream).await };
 
-        let (client_res, _received) = futures::future::join(client_fut, server_fut).await;
-        match client_res {
+        let (client_result, _received) = futures::future::join(client_future, server_future).await;
+        match client_result {
             Err(libcfd_rpc::RpcError::Protocol(message)) => {
                 assert!(
                     message.contains("answer id"),
@@ -265,7 +266,7 @@ fn tunnel_client_unexpected_message_kind_fails_safely() {
     futures::executor::block_on(async {
         let (client_stream, server_stream) = client_stream();
 
-        let client_fut = async move {
+        let client_future = async move {
             let rpc = RpcClient::new(client_stream);
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
@@ -278,10 +279,10 @@ fn tunnel_client_unexpected_message_kind_fails_safely() {
                 )
                 .await
         };
-        let server_fut = async move { serve_mock_unexpected_kind(server_stream).await };
+        let server_future = async move { serve_mock_unexpected_kind(server_stream).await };
 
-        let (client_res, _received) = futures::future::join(client_fut, server_fut).await;
-        match client_res {
+        let (client_result, _received) = futures::future::join(client_future, server_future).await;
+        match client_result {
             Err(libcfd_rpc::RpcError::Protocol(message)) => {
                 assert!(
                     message.contains("expected return"),
@@ -298,7 +299,7 @@ fn tunnel_client_garbage_after_bootstrap_fails_safely() {
     futures::executor::block_on(async {
         let (client_stream, server_stream) = client_stream();
 
-        let client_fut = async move {
+        let client_future = async move {
             let rpc = RpcClient::new(client_stream);
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
@@ -311,10 +312,10 @@ fn tunnel_client_garbage_after_bootstrap_fails_safely() {
                 )
                 .await
         };
-        let server_fut = async move { serve_mock_garbage(server_stream, &[0xff; 32]).await };
+        let server_future = async move { serve_mock_garbage(server_stream, &[0xff; 32]).await };
 
-        let (client_res, _received) = futures::future::join(client_fut, server_fut).await;
-        match client_res {
+        let (client_result, _received) = futures::future::join(client_future, server_future).await;
+        match client_result {
             Err(libcfd_rpc::RpcError::Protocol(_)) => {}
             other => panic!("expected protocol error, got {other:?}"),
         }
@@ -326,7 +327,7 @@ fn tunnel_client_eof_after_bootstrap_fails_safely() {
     futures::executor::block_on(async {
         let (client_stream, server_stream) = client_stream();
 
-        let client_fut = async move {
+        let client_future = async move {
             let rpc = RpcClient::new(client_stream);
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
@@ -339,10 +340,10 @@ fn tunnel_client_eof_after_bootstrap_fails_safely() {
                 )
                 .await
         };
-        let server_fut = async move { serve_mock_close_after_bootstrap(server_stream).await };
+        let server_future = async move { serve_mock_close_after_bootstrap(server_stream).await };
 
-        let (client_res, _received) = futures::future::join(client_fut, server_fut).await;
-        match client_res {
+        let (client_result, _received) = futures::future::join(client_future, server_future).await;
+        match client_result {
             Err(libcfd_rpc::RpcError::Eof) => {}
             other => panic!("expected eof, got {other:?}"),
         }
@@ -354,17 +355,17 @@ fn tunnel_client_unregisters_with_mock_edge() {
     futures::executor::block_on(async {
         let (client_stream, server_stream) = client_stream();
 
-        let client_fut = async move {
+        let client_future = async move {
             let rpc = RpcClient::new(client_stream);
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
             client.unregister_connection().await
         };
-        let server_fut = async move { serve_mock(server_stream).await };
+        let server_future = async move { serve_mock(server_stream).await };
 
-        let (client_res, (received, _decoded)) =
-            futures::future::join(client_fut, server_fut).await;
-        client_res.expect("unregister should succeed");
+        let (client_result, (received, _decoded)) =
+            futures::future::join(client_future, server_future).await;
+        client_result.expect("unregister should succeed");
 
         assert_eq!(
             received,
@@ -386,16 +387,16 @@ fn tunnel_client_close_releases_bootstrap_capability() {
     futures::executor::block_on(async {
         let (client_stream, server_stream) = client_stream();
 
-        let client_fut = async move {
+        let client_future = async move {
             let rpc = RpcClient::new(client_stream);
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
             let stream = client.close().await.unwrap();
             drop(stream);
         };
-        let server_fut = async move { serve_mock_with_release(server_stream).await };
+        let server_future = async move { serve_mock_with_release(server_stream).await };
 
-        let (_client_res, received) = futures::future::join(client_fut, server_fut).await;
+        let (_client_result, received) = futures::future::join(client_future, server_future).await;
 
         assert_eq!(received, vec![Received::Bootstrap, Received::Release,]);
     });
@@ -406,16 +407,16 @@ fn tunnel_client_into_inner_skips_release() {
     futures::executor::block_on(async {
         let (client_stream, server_stream) = client_stream();
 
-        let client_fut = async move {
+        let client_future = async move {
             let rpc = RpcClient::new(client_stream);
             let mut client = TunnelClient::new(rpc);
             client.bootstrap().await.unwrap();
             let stream = client.into_inner().into_inner();
             drop(stream);
         };
-        let server_fut = async move { serve_mock_with_release(server_stream).await };
+        let server_future = async move { serve_mock_with_release(server_stream).await };
 
-        let (_client_res, received) = futures::future::join(client_fut, server_fut).await;
+        let (_client_result, received) = futures::future::join(client_future, server_future).await;
         // into_inner must hand the stream back without releasing the
         // bootstrapped capability.
         assert_eq!(received, vec![Received::Bootstrap,]);

@@ -65,7 +65,7 @@ async fn https_get(url: &str) -> Result<(u16, Vec<u8>), String> {
 
     let uri: http::Uri = url
         .parse()
-        .map_err(|e| format!("invalid url {url:?}: {e}"))?;
+        .map_err(|error| format!("invalid url {url:?}: {error}"))?;
     let host = uri
         .host()
         .ok_or_else(|| format!("url {url:?} has no host"))?
@@ -76,8 +76,8 @@ async fn https_get(url: &str) -> Result<(u16, Vec<u8>), String> {
     } else {
         uri.path()
     };
-    let server_name =
-        ServerName::try_from(host.clone()).map_err(|e| format!("invalid host {host:?}: {e}"))?;
+    let server_name = ServerName::try_from(host.clone())
+        .map_err(|error| format!("invalid host {host:?}: {error}"))?;
 
     let mut store = rustls::RootCertStore::empty();
     store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -88,16 +88,16 @@ async fn https_get(url: &str) -> Result<(u16, Vec<u8>), String> {
 
     let address = tokio::net::lookup_host((host.as_str(), port))
         .await
-        .map_err(|e| format!("resolve {host}: {e}"))?
+        .map_err(|error| format!("resolve {host}: {error}"))?
         .next()
         .ok_or_else(|| format!("no address for {host}"))?;
     let tcp = TcpStream::connect(address)
         .await
-        .map_err(|e| format!("tcp connect {address}: {e}"))?;
+        .map_err(|error| format!("tcp connect {address}: {error}"))?;
     let mut stream = connector
         .connect(server_name, tcp)
         .await
-        .map_err(|e| format!("tls handshake with {host}: {e}"))?;
+        .map_err(|error| format!("tls handshake with {host}: {error}"))?;
 
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: libcfd-named-tunnel-example\r\nConnection: close\r\n\r\n"
@@ -105,19 +105,19 @@ async fn https_get(url: &str) -> Result<(u16, Vec<u8>), String> {
     stream
         .write_all(request.as_bytes())
         .await
-        .map_err(|e| format!("write request: {e}"))?;
+        .map_err(|error| format!("write request: {error}"))?;
     let mut buffer = Vec::new();
     stream
         .read_to_end(&mut buffer)
         .await
-        .map_err(|e| format!("read response: {e}"))?;
+        .map_err(|error| format!("read response: {error}"))?;
 
     let header_end = buffer
         .windows(4)
-        .position(|w| w == b"\r\n\r\n")
+        .position(|window| window == b"\r\n\r\n")
         .ok_or_else(|| "response has no header terminator".to_string())?;
     let head = std::str::from_utf8(&buffer[..header_end])
-        .map_err(|e| format!("response head is not utf-8: {e}"))?;
+        .map_err(|error| format!("response head is not utf-8: {error}"))?;
     let status: u16 = head
         .lines()
         .next()
@@ -147,9 +147,9 @@ async fn verify_hostnames(hostnames: Vec<String>) {
                         break;
                     }
                 }
-                Err(e) => {
+                Err(error) => {
                     last_status = 0;
-                    last_body = format!("https get error: {e}");
+                    last_body = format!("https get error: {error}");
                 }
             }
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -169,13 +169,13 @@ async fn verify_hostnames(hostnames: Vec<String>) {
 async fn main() -> Result<(), libcfd::Error> {
     tracing_subscriber::fmt::init();
 
-    let arg = std::env::args()
+    let argument = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "credentials.json".into());
-    let tunnel = if std::path::Path::new(&arg).is_file() {
-        NamedTunnel::from_credentials_file(&arg)?
+    let tunnel = if std::path::Path::new(&argument).is_file() {
+        NamedTunnel::from_credentials_file(&argument)?
     } else {
-        NamedTunnel::from_token(&arg)?
+        NamedTunnel::from_token(&argument)?
     };
     println!(
         "loaded named tunnel {} (account {})",

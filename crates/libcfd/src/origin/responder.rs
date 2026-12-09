@@ -20,7 +20,7 @@ pub struct HttpResponder {
 
 impl HttpResponder {
     /// Creates the per-request responder and receiver pair for a transport.
-    #[cfg_attr(not(edge_conn), allow(dead_code))]
+    #[cfg_attr(not(edge_connection), allow(dead_code))]
     pub(crate) fn channel() -> (Self, oneshot::Receiver<Result<Response, String>>) {
         let (tx, rx) = oneshot::channel();
         (Self { tx }, rx)
@@ -51,7 +51,7 @@ pub struct WebSocketResponder {
 
 impl WebSocketResponder {
     /// Creates the per-request responder and receiver pair for a transport.
-    #[cfg_attr(not(edge_conn), allow(dead_code))]
+    #[cfg_attr(not(edge_connection), allow(dead_code))]
     pub(crate) fn channel() -> (Self, oneshot::Receiver<Result<WebSocketConnection, String>>) {
         let (tx, rx) = oneshot::channel();
         (Self { tx }, rx)
@@ -83,7 +83,7 @@ pub struct TcpResponder {
 
 impl TcpResponder {
     /// Creates the per-request responder and receiver pair for a transport.
-    #[cfg_attr(not(edge_conn), allow(dead_code))]
+    #[cfg_attr(not(edge_connection), allow(dead_code))]
     pub(crate) fn channel() -> (Self, oneshot::Receiver<Result<Stream, String>>) {
         let (tx, rx) = oneshot::channel();
         (Self { tx }, rx)
@@ -110,7 +110,7 @@ impl StreamResponder for TcpResponder {}
 
 /// Waits for the origin handler's outcome, folding handler failures and a
 /// dropped responder into an error message.
-#[cfg_attr(not(edge_conn), allow(dead_code))]
+#[cfg_attr(not(edge_connection), allow(dead_code))]
 pub(crate) async fn wait_outcome<T>(
     receiver: oneshot::Receiver<Result<T, String>>,
 ) -> Result<T, String> {

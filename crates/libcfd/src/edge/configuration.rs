@@ -60,11 +60,14 @@ impl CloudflaredHandler for EdgeConfigurationHandler {
                     error: String::new(),
                 }
             }
-            Err(e) => {
-                tracing::warn!(version, "ignoring unparseable remote configuration: {e}");
+            Err(error) => {
+                tracing::warn!(
+                    version,
+                    "ignoring unparseable remote configuration: {error}"
+                );
                 UpdateConfigurationResponse {
                     latest_applied_version: self.applied.load(Ordering::SeqCst),
-                    error: e,
+                    error,
                 }
             }
         }
@@ -90,7 +93,7 @@ pub(crate) fn parse_remote_configuration(
         ingress: Vec<IngressRule>,
     }
     let parsed: IngressConfiguration = serde_json::from_slice(configuration)
-        .map_err(|e| format!("config is not valid JSON: {e}"))?;
+        .map_err(|error| format!("config is not valid JSON: {error}"))?;
     let mut hostnames = Vec::new();
     let mut services = Vec::new();
     for rule in parsed.ingress {

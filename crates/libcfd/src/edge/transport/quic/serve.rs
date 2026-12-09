@@ -41,12 +41,12 @@ pub(crate) async fn serve_requests(
             _ = stop_accepting.notified() => break Ok(()),
             joined = tasks.join_next(), if !tasks.is_empty() => {
                 match joined {
-                    Some(Ok(Err(e))) => {
-                        tracing::debug!("request stream failed: {e}");
+                    Some(Ok(Err(error))) => {
+                        tracing::debug!("request stream failed: {error}");
                     }
                     Some(Ok(Ok(()))) => {}
-                    Some(Err(e)) => {
-                        tracing::debug!("request stream task failed: {e}");
+                    Some(Err(error)) => {
+                        tracing::debug!("request stream task failed: {error}");
                     }
                     None => {}
                 }
@@ -55,12 +55,17 @@ pub(crate) async fn serve_requests(
                 match accepted {
                     Ok(Some(stream)) => {
                         let stream_id = stream.id();
-                        let o = origin.clone();
-                        let ch = configuration_handler.clone();
-                        let c = connection.clone();
+                        let origin = origin.clone();
+                        let configuration_handler = configuration_handler.clone();
+                        let connection = connection.clone();
                         tasks.spawn(async move {
-                            let result = serve_stream(o.as_ref(), ch.as_ref(), stream).await;
-                            c.release(stream_id);
+                            let result = serve_stream(
+                                origin.as_ref(),
+                                configuration_handler.as_ref(),
+                                stream,
+                            )
+                            .await;
+                            connection.release(stream_id);
                             result
                         });
                     }
@@ -71,7 +76,7 @@ pub(crate) async fn serve_requests(
                                 .unwrap_or_else(|| "connection closed".into()),
                         ));
                     }
-                    Err(e) => break Err(e),
+                    Err(error) => break Err(error),
                 }
             }
         }
@@ -146,18 +151,18 @@ async fn handle_quic_http(
         error: String::new(),
         metadata,
     };
-    if let Err(e) = write_response_preamble(&mut response_stream, &connect_response).await {
+    if let Err(error) = write_response_preamble(&mut response_stream, &connect_response).await {
         stream.cancel_write();
-        return Err(e);
+        return Err(error);
     }
 
     let mut body = response.body;
     let copied = futures_util::io::copy(&mut body, &mut response_stream).await;
     match copied {
         Ok(_) => {}
-        Err(e) => {
+        Err(error) => {
             stream.cancel_write();
-            return Err(Error::edge_io(e));
+            return Err(Error::edge_io(error));
         }
     }
     tracing::trace!(stream = stream.id(), "response sent");
@@ -287,11 +292,11 @@ fn encode_response_metadata(response: &Response) -> Vec<(String, String)> {
         response.status.as_u16().to_string(),
     )];
     for (name, value) in response.headers.iter() {
-        let val_str = match value.to_str() {
-            Ok(s) => s.to_string(),
+        let value_text = match value.to_str() {
+            Ok(text) => text.to_string(),
             Err(_) => String::from_utf8_lossy(value.as_bytes()).to_string(),
         };
-        metadata.push((format!("{HEADER_KEY_PREFIX}{name}"), val_str));
+        metadata.push((format!("{HEADER_KEY_PREFIX}{name}"), value_text));
     }
     metadata
 }
@@ -305,8 +310,8 @@ async fn drain_unread(stream: QuicStream) {
     loop {
         let result = tokio::time::timeout(DRAIN_TIMEOUT, drain.read(&mut buffer)).await;
         match result {
-            Ok(Ok(n)) if n > 0 => {
-                total = total.saturating_add(n as u64);
+            Ok(Ok(bytes_read)) if bytes_read > 0 => {
+                total = total.saturating_add(bytes_read as u64);
                 if total >= DRAIN_LIMIT {
                     gave_up = true;
                     break;

@@ -6,7 +6,7 @@
 
 use crate::error::Result;
 use crate::io::{AsyncStream, read_message};
-use crate::quic_metadata_protocol_capnp as mpc;
+use crate::quic_metadata_protocol_capnp as metadata_protocol;
 
 /// Magic bytes that identify a data (request) stream, from cloudflared's
 /// `tunnelrpc/quic/protocol.go`.
@@ -39,19 +39,19 @@ pub enum ConnectionType {
 }
 
 impl ConnectionType {
-    fn from_capnp(t: mpc::ConnectionType) -> Result<Self> {
-        Ok(match t {
-            mpc::ConnectionType::Http => Self::Http,
-            mpc::ConnectionType::Websocket => Self::Websocket,
-            mpc::ConnectionType::Tcp => Self::Tcp,
+    fn from_capnp(connection_type: metadata_protocol::ConnectionType) -> Result<Self> {
+        Ok(match connection_type {
+            metadata_protocol::ConnectionType::Http => Self::Http,
+            metadata_protocol::ConnectionType::Websocket => Self::Websocket,
+            metadata_protocol::ConnectionType::Tcp => Self::Tcp,
         })
     }
 
-    fn to_capnp(self) -> mpc::ConnectionType {
+    fn to_capnp(self) -> metadata_protocol::ConnectionType {
         match self {
-            Self::Http => mpc::ConnectionType::Http,
-            Self::Websocket => mpc::ConnectionType::Websocket,
-            Self::Tcp => mpc::ConnectionType::Tcp,
+            Self::Http => metadata_protocol::ConnectionType::Http,
+            Self::Websocket => metadata_protocol::ConnectionType::Websocket,
+            Self::Tcp => metadata_protocol::ConnectionType::Tcp,
         }
     }
 }
@@ -100,17 +100,17 @@ pub async fn write_connect_response<S: AsyncStream + Unpin>(
 /// bytes identical to the reference implementation.
 pub fn encode_connect_response(response: &ConnectResponse) -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
-    let mut root = message.init_root::<mpc::connect_response::Builder>();
+    let mut root = message.init_root::<metadata_protocol::connect_response::Builder>();
     if !response.error.is_empty() {
         root.set_error(&response.error);
     }
-    let mut md = root
+    let mut metadata = root
         .reborrow()
         .init_metadata(response.metadata.len() as u32);
-    for (i, (key, val)) in response.metadata.iter().enumerate() {
-        let mut entry = md.reborrow().get(i as u32);
+    for (index, (key, value)) in response.metadata.iter().enumerate() {
+        let mut entry = metadata.reborrow().get(index as u32);
         entry.set_key(key);
-        entry.set_val(val);
+        entry.set_val(value);
     }
     crate::io::serialize_message(&message)
 }
@@ -118,14 +118,14 @@ pub fn encode_connect_response(response: &ConnectResponse) -> Vec<u8> {
 /// Encodes a `ConnectRequest` into framed Cap'n Proto message bytes.
 pub fn encode_connect_request(request: &ConnectRequest) -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
-    let mut root = message.init_root::<mpc::connect_request::Builder>();
+    let mut root = message.init_root::<metadata_protocol::connect_request::Builder>();
     root.set_dest(&request.destination);
     root.set_type(request.connection_type.to_capnp());
-    let mut md = root.reborrow().init_metadata(request.metadata.len() as u32);
-    for (i, (key, val)) in request.metadata.iter().enumerate() {
-        let mut entry = md.reborrow().get(i as u32);
+    let mut metadata = root.reborrow().init_metadata(request.metadata.len() as u32);
+    for (index, (key, value)) in request.metadata.iter().enumerate() {
+        let mut entry = metadata.reborrow().get(index as u32);
         entry.set_key(key);
-        entry.set_val(val);
+        entry.set_val(value);
     }
     crate::io::serialize_message(&message)
 }
@@ -133,7 +133,7 @@ pub fn encode_connect_request(request: &ConnectRequest) -> Vec<u8> {
 fn decode_connect_request_message<R: capnp::message::ReaderSegments>(
     reader: &capnp::message::Reader<R>,
 ) -> Result<ConnectRequest> {
-    let root = reader.get_root::<mpc::connect_request::Reader>()?;
+    let root = reader.get_root::<metadata_protocol::connect_request::Reader>()?;
     let destination = root.get_dest()?.to_str()?.to_string();
     let connection_type = ConnectionType::from_capnp(root.get_type()?)?;
     let mut metadata = Vec::new();
@@ -165,7 +165,7 @@ pub fn decode_connect_response_bytes(bytes: &[u8]) -> Result<ConnectResponse> {
         &mut &bytes[..],
         capnp::message::ReaderOptions::new(),
     )?;
-    let root = reader.get_root::<mpc::connect_response::Reader>()?;
+    let root = reader.get_root::<metadata_protocol::connect_response::Reader>()?;
     let error = root.get_error()?.to_str()?.to_string();
     let mut metadata = Vec::new();
     for entry in root.get_metadata()? {

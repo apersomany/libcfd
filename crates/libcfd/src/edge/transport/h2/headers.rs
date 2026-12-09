@@ -18,7 +18,7 @@ pub(crate) const RESPONSE_METADATA_HEADER: &str = "cf-cloudflared-response-meta"
 const RESPONSE_METADATA_ORIGIN: &str = r#"{"src":"origin"}"#;
 /// The internal upgrade header used to classify edge-initiated streams.
 pub(crate) const INTERNAL_UPGRADE_HEADER: &str = "cf-cloudflared-proxy-connection-upgrade";
-pub(crate) const INTERNAL_TCP_SRC_HEADER: &str = "cf-cloudflared-proxy-src";
+pub(crate) const INTERNAL_TCP_SOURCE_HEADER: &str = "cf-cloudflared-proxy-src";
 pub(crate) const WEBSOCKET_UPGRADE: &str = "websocket";
 pub(crate) const CONTROL_STREAM_UPGRADE: &str = "control-stream";
 pub(crate) const CONFIGURATION_UPDATE: &str = "update-configuration";
@@ -28,22 +28,22 @@ const TRACING_INTERNAL_HEADER: &str = "cf-int-cloudflared-tracing";
 /// Serializes HTTP/1 headers as `[base64(name):base64(value);]`, exactly like
 /// cloudflared's `SerializeHeaders`.
 pub(crate) fn serialize_headers(headers: &[(String, String)]) -> String {
-    let mut out = String::new();
+    let mut output = String::new();
     for (name, value) in headers {
-        if !out.is_empty() {
-            out.push(';');
+        if !output.is_empty() {
+            output.push(';');
         }
-        out.push_str(&encode_base64(name));
-        out.push(':');
-        out.push_str(&encode_base64(value));
+        output.push_str(&encode_base64(name));
+        output.push(':');
+        output.push_str(&encode_base64(value));
     }
-    out
+    output
 }
 
 /// Deserializes headers serialized by [`serialize_headers`].
 #[cfg(test)]
 pub(crate) fn deserialize_headers(serialized: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+    let mut output = Vec::new();
     for pair in serialized.split(';') {
         if pair.is_empty() {
             continue;
@@ -57,9 +57,9 @@ pub(crate) fn deserialize_headers(serialized: &str) -> Vec<(String, String)> {
         let Ok(value) = decode_base64(value) else {
             continue;
         };
-        out.push((name, value));
+        output.push((name, value));
     }
-    out
+    output
 }
 
 fn encode_base64(input: &str) -> String {

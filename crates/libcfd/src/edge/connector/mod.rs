@@ -93,9 +93,9 @@ impl EdgeConnector {
             };
             let edges = match discovery {
                 Ok(edges) => edges,
-                Err(e) => {
+                Err(error) => {
                     // Discovery failure is retryable: cloudflared keeps retrying rather than aborting the run.
-                    tracing::warn!("edge discovery failed, retrying: {e}");
+                    tracing::warn!("edge discovery failed, retrying: {error}");
                     attempt = attempt.saturating_add(1);
                     let delay = retry_delay(attempt, self.options.backoff);
                     tracing::debug!(attempt, ?delay, "retrying edge discovery");
@@ -160,9 +160,9 @@ impl EdgeConnector {
                         tracing::warn!(address = %edge.address, "duplicate connection, trying next edge");
                         continue;
                     }
-                    Err(e) if e.is_permanent() => return Err(e),
-                    Err(e) => {
-                        tracing::warn!(address = %edge.address, ?transport, "edge connection failed: {e}");
+                    Err(error) if error.is_permanent() => return Err(error),
+                    Err(error) => {
+                        tracing::warn!(address = %edge.address, ?transport, "edge connection failed: {error}");
                     }
                 }
                 #[cfg(quic_any)]

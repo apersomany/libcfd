@@ -22,7 +22,7 @@ use libcfd::{QuickTunnel, QuickTunnelOptions, create_quick_tunnel};
 use super::{DNS_WAIT, POLL_INTERVAL};
 
 /// The state directory at the workspace root, resolved from the crate root.
-pub const STATE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/state");
+pub const STATE_DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/state");
 const QUICK_FILE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../tests/state/quick_tunnel.json"
@@ -43,7 +43,7 @@ pub struct StateLock {
 impl StateLock {
     /// Acquires the lock, blocking until it is free.
     pub fn acquire() -> io::Result<Self> {
-        std::fs::create_dir_all(STATE_DIR)?;
+        std::fs::create_dir_all(STATE_DIRECTORY)?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -73,23 +73,23 @@ pub async fn hostname_resolves(hostname: &str) -> bool {
 /// resolver fails (e.g. a broken VPN proxy). Test-only: the library always
 /// uses the system resolver.
 pub async fn resolve_host(hostname: &str) -> Result<Vec<std::net::IpAddr>, String> {
-    if let Ok(addrs) = tokio::net::lookup_host((hostname, 0)).await {
-        let ips: Vec<std::net::IpAddr> = addrs.map(|addr| addr.ip()).collect();
+    if let Ok(addresses) = tokio::net::lookup_host((hostname, 0)).await {
+        let ips: Vec<std::net::IpAddr> = addresses.map(|address| address.ip()).collect();
         if !ips.is_empty() {
             return Ok(ips);
         }
     }
-    doh_lookup(hostname).await
+    dns_over_https_lookup(hostname).await
 }
 
 /// Queries Cloudflare's public DNS-over-HTTPS endpoint directly (the IP is
 /// literal, so no resolution is involved and there is no recursion).
-async fn doh_lookup(hostname: &str) -> Result<Vec<std::net::IpAddr>, String> {
+async fn dns_over_https_lookup(hostname: &str) -> Result<Vec<std::net::IpAddr>, String> {
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let server_name = rustls_pki_types::ServerName::try_from("1.1.1.1".to_string())
-        .map_err(|e| format!("invalid doh server name: {e}"))?;
+        .map_err(|error| format!("invalid doh server name: {error}"))?;
     let mut store = rustls::RootCertStore::empty();
     store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let configuration = rustls::ClientConfig::builder()
@@ -98,11 +98,11 @@ async fn doh_lookup(hostname: &str) -> Result<Vec<std::net::IpAddr>, String> {
     let connector = tokio_rustls::TlsConnector::from(Arc::new(configuration));
     let tcp = tokio::net::TcpStream::connect((std::net::IpAddr::from([1, 1, 1, 1]), 443))
         .await
-        .map_err(|e| format!("doh connect: {e}"))?;
+        .map_err(|error| format!("doh connect: {error}"))?;
     let mut stream = connector
         .connect(server_name, tcp)
         .await
-        .map_err(|e| format!("doh tls: {e}"))?;
+        .map_err(|error| format!("doh tls: {error}"))?;
     let request = format!(
         "GET /dns-query?name={hostname}&type=A HTTP/1.1\r\nHost: 1.1.1.1\r\n\
          Accept: application/dns-json\r\nConnection: close\r\n\r\n"
@@ -110,22 +110,22 @@ async fn doh_lookup(hostname: &str) -> Result<Vec<std::net::IpAddr>, String> {
     stream
         .write_all(request.as_bytes())
         .await
-        .map_err(|e| format!("doh write: {e}"))?;
+        .map_err(|error| format!("doh write: {error}"))?;
     let mut body = Vec::new();
     stream
         .read_to_end(&mut body)
         .await
-        .map_err(|e| format!("doh read: {e}"))?;
+        .map_err(|error| format!("doh read: {error}"))?;
     let header_end = body
         .windows(4)
-        .position(|w| w == b"\r\n\r\n")
+        .position(|window| window == b"\r\n\r\n")
         .ok_or_else(|| "doh response has no headers".to_string())?;
     let parsed: serde_json::Value = serde_json::from_slice(&body[header_end + 4..])
-        .map_err(|e| format!("doh response is not json: {e}"))?;
+        .map_err(|error| format!("doh response is not json: {error}"))?;
     let mut ips = Vec::new();
-    if let Some(answer) = parsed.get("Answer").and_then(|a| a.as_array()) {
+    if let Some(answer) = parsed.get("Answer").and_then(|answer| answer.as_array()) {
         for entry in answer {
-            if let Some(data) = entry.get("data").and_then(|d| d.as_str())
+            if let Some(data) = entry.get("data").and_then(|data| data.as_str())
                 && let Ok(ip) = data.parse::<std::net::IpAddr>()
             {
                 ips.push(ip);
@@ -156,11 +156,11 @@ pub async fn wait_for_resolution(hostname: &str) -> bool {
 /// owner-only permissions.
 pub(crate) fn atomic_write(path: &str, bytes: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(STATE_DIR)?;
-    let tmp = format!("{path}.tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(&tmp, path)
+    std::fs::create_dir_all(STATE_DIRECTORY)?;
+    let temporary_path = format!("{path}.tmp");
+    std::fs::write(&temporary_path, bytes)?;
+    std::fs::set_permissions(&temporary_path, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::rename(&temporary_path, path)
 }
 
 #[cfg(feature = "quick-tunnel")]

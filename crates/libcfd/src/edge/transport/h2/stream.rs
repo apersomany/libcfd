@@ -60,7 +60,7 @@ impl ReceiveStreamReader {
 impl AsyncRead for ReceiveStreamReader {
     fn poll_read(
         mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        context: &mut Context<'_>,
         buffer: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         loop {
@@ -69,22 +69,23 @@ impl AsyncRead for ReceiveStreamReader {
             }
             if let Some(chunk) = self.chunk.take() {
                 if self.position < chunk.len() {
-                    let n = std::cmp::min(chunk.len() - self.position, buffer.len());
-                    buffer[..n].copy_from_slice(&chunk[self.position..self.position + n]);
-                    self.position += n;
+                    let bytes_to_copy = std::cmp::min(chunk.len() - self.position, buffer.len());
+                    buffer[..bytes_to_copy]
+                        .copy_from_slice(&chunk[self.position..self.position + bytes_to_copy]);
+                    self.position += bytes_to_copy;
                     if self.position < chunk.len() {
                         self.chunk = Some(chunk);
                     } else {
                         let used = chunk.len();
                         if let Some(receive) = self.receive.as_mut()
-                            && let Err(e) = receive.flow_control().release_capacity(used)
+                            && let Err(error) = receive.flow_control().release_capacity(used)
                         {
-                            return Poll::Ready(Err(io::Error::other(e)));
+                            return Poll::Ready(Err(io::Error::other(error)));
                         }
                         self.chunk = None;
                         self.position = 0;
                     }
-                    return Poll::Ready(Ok(n));
+                    return Poll::Ready(Ok(bytes_to_copy));
                 }
                 self.position = 0;
             }
@@ -92,12 +93,12 @@ impl AsyncRead for ReceiveStreamReader {
                 self.eof = true;
                 return Poll::Ready(Ok(0));
             };
-            match Pin::new(receive).poll_data(cx) {
+            match Pin::new(receive).poll_data(context) {
                 Poll::Ready(Some(Ok(chunk))) => {
                     self.chunk = Some(chunk);
                 }
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(io::Error::other(e)));
+                Poll::Ready(Some(Err(error))) => {
+                    return Poll::Ready(Err(io::Error::other(error)));
                 }
                 Poll::Ready(None) => {
                     self.eof = true;
@@ -176,7 +177,7 @@ impl SendStreamWriter {
 impl AsyncWrite for SendStreamWriter {
     fn poll_write(
         mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        context: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
         if self.closed {
@@ -190,7 +191,7 @@ impl AsyncWrite for SendStreamWriter {
         }
         if self.send.capacity() == 0 {
             self.send.reserve_capacity(buffer.len());
-            match Pin::new(&mut self.send).poll_capacity(cx) {
+            match Pin::new(&mut self.send).poll_capacity(context) {
                 Poll::Ready(Some(Ok(_))) => {}
                 Poll::Ready(None) => {
                     return Poll::Ready(Err(io::Error::new(
@@ -198,27 +199,27 @@ impl AsyncWrite for SendStreamWriter {
                         "stream reset by peer",
                     )));
                 }
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(io::Error::other(e)));
+                Poll::Ready(Some(Err(error))) => {
+                    return Poll::Ready(Err(io::Error::other(error)));
                 }
                 Poll::Pending => return Poll::Pending,
             }
         }
-        let n = std::cmp::min(buffer.len(), self.send.capacity());
+        let bytes_to_write = std::cmp::min(buffer.len(), self.send.capacity());
         match self
             .send
-            .send_data(Bytes::copy_from_slice(&buffer[..n]), false)
+            .send_data(Bytes::copy_from_slice(&buffer[..bytes_to_write]), false)
         {
-            Ok(()) => Poll::Ready(Ok(n)),
-            Err(e) => Poll::Ready(Err(io::Error::other(e))),
+            Ok(()) => Poll::Ready(Ok(bytes_to_write)),
+            Err(error) => Poll::Ready(Err(io::Error::other(error))),
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(mut self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.closed {
             self.closed = true;
             let _ = self.send.send_data(Bytes::new(), true);
@@ -246,28 +247,28 @@ impl H2Bidirectional {
 impl AsyncRead for H2Bidirectional {
     fn poll_read(
         self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        context: &mut Context<'_>,
         buffer: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().read).poll_read(cx, buffer)
+        Pin::new(&mut self.get_mut().read).poll_read(context, buffer)
     }
 }
 
 impl AsyncWrite for H2Bidirectional {
     fn poll_write(
         self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        context: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().write).poll_write(cx, buffer)
+        Pin::new(&mut self.get_mut().write).poll_write(context, buffer)
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().write).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().write).poll_flush(context)
     }
 
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().write).poll_close(cx)
+    fn poll_close(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().write).poll_close(context)
     }
 }
 

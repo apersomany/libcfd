@@ -54,8 +54,9 @@ pub struct QuickTunnel {
 }
 
 impl std::fmt::Debug for QuickTunnel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("QuickTunnel")
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("QuickTunnel")
             .field("tunnel_identifier", &self.tunnel_identifier)
             .field("name", &self.name)
             .field("hostname", &self.hostname)
@@ -139,13 +140,13 @@ pub async fn create_quick_tunnel(options: &QuickTunnelOptions) -> Result<QuickTu
 
 /// Validates and decodes a quick tunnel API response body.
 pub(crate) fn parse_response(body: &[u8]) -> Result<QuickTunnel> {
-    let data: QuickTunnelResponse =
-        serde_json::from_slice(body).map_err(|e| Error::quick_tunnel_response(e.to_string()))?;
+    let data: QuickTunnelResponse = serde_json::from_slice(body)
+        .map_err(|error| Error::quick_tunnel_response(error.to_string()))?;
     if !data.success {
         let message = data
             .errors
             .first()
-            .map(|e| format!("{}: {}", e.code, e.message))
+            .map(|error| format!("{}: {}", error.code, error.message))
             .unwrap_or_else(|| "unknown error".into());
         return Err(Error::quick_tunnel_api(message));
     }
@@ -182,15 +183,15 @@ mod tests {
 
     #[test]
     fn quick_tunnel_url_prepends_scheme() {
-        let t = quick();
-        assert_eq!(t.url(), "https://abc.trycloudflare.com");
+        let tunnel = quick();
+        assert_eq!(tunnel.url(), "https://abc.trycloudflare.com");
     }
 
     #[test]
     fn quick_tunnel_url_keeps_scheme() {
-        let mut t = quick();
-        t.hostname = "https://abc.trycloudflare.com".into();
-        assert_eq!(t.url(), "https://abc.trycloudflare.com");
+        let mut tunnel = quick();
+        tunnel.hostname = "https://abc.trycloudflare.com".into();
+        assert_eq!(tunnel.url(), "https://abc.trycloudflare.com");
     }
 
     #[test]
@@ -198,10 +199,10 @@ mod tests {
         let body = br#"{"success":true,"result":{"id":"6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f","name":"","hostname":"random.trycloudflare.com","account_tag":"abc123","secret":"c2VjcmV0"}}"#;
         let data: QuickTunnelResponse = serde_json::from_slice(body).unwrap();
         assert!(data.success);
-        let r = data.result.unwrap();
-        assert_eq!(r.hostname, "random.trycloudflare.com");
-        assert_eq!(r.account_tag, "abc123");
-        assert_eq!(r.secret, b"secret");
+        let result = data.result.unwrap();
+        assert_eq!(result.hostname, "random.trycloudflare.com");
+        assert_eq!(result.account_tag, "abc123");
+        assert_eq!(result.secret, b"secret");
     }
 
     #[test]

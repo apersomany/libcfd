@@ -7,7 +7,7 @@ mod common;
 use common::{StubHook, TokioBridge};
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|x| format!("{x:02x}")).collect()
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Golden bytes produced by capnp-go v2.18.0 (the wire format cloudflared
@@ -59,10 +59,13 @@ const GOLDEN: &[(&str, &str)] = &[
 ];
 
 fn golden_hex(name: &str) -> Vec<u8> {
-    let (_, h) = GOLDEN.iter().find(|(n, _)| *n == name).expect("golden");
-    (0..h.len())
+    let (_, hex_string) = GOLDEN
+        .iter()
+        .find(|(entry_name, _)| *entry_name == name)
+        .expect("golden");
+    (0..hex_string.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+        .map(|offset| u8::from_str_radix(&hex_string[offset..offset + 2], 16).unwrap())
         .collect()
 }
 
@@ -72,13 +75,13 @@ fn golden_messages_match_go_reference() {
     {
         let mut message = capnp::message::Builder::new_default();
         let root = message.init_root::<rpc_capnp::message::Builder>();
-        let mut bs = root.init_bootstrap();
-        bs.set_question_id(0);
+        let mut bootstrap = root.init_bootstrap();
+        bootstrap.set_question_id(0);
         assert_eq!(
             hex(&capnp::serialize::write_message_to_words(&message)),
             golden_hex("bootstrap")
                 .iter()
-                .map(|b| format!("{b:02x}"))
+                .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
         );
     }
@@ -88,69 +91,73 @@ fn golden_messages_match_go_reference() {
         let root = message.init_root::<rpc_capnp::message::Builder>();
         let mut call = root.init_call();
         call.set_question_id(1);
-        let mut mt = call.reborrow().init_target();
-        mt.set_imported_cap(0);
+        let mut message_target = call.reborrow().init_target();
+        message_target.set_imported_cap(0);
         call.reborrow().set_interface_id(0xf71695ec7fe85497);
         call.reborrow().set_method_id(0);
         call.reborrow().init_send_results_to().set_caller(());
         let mut payload = call.reborrow().init_params();
-        let mut params = payload
+        let mut parameters = payload
             .reborrow()
             .init_content()
             .init_as::<tunnelrpc_capnp::registration_server::register_connection_params::Builder>(
         );
         {
-            let mut a = params.reborrow().init_auth();
-            a.set_account_tag("account-tag-123");
-            a.set_tunnel_secret(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+            let mut authentication = parameters.reborrow().init_auth();
+            authentication.set_account_tag("account-tag-123");
+            authentication
+                .set_tunnel_secret(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
         }
-        params.set_tunnel_id(&[
+        parameters.set_tunnel_id(&[
             0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
             0x88, 0x99,
         ]);
-        params.set_conn_index(0);
+        parameters.set_conn_index(0);
         {
-            let mut o = params.reborrow().init_options();
-            let mut c = o.reborrow().init_client();
-            c.set_client_id(b"0123456789abcdef");
-            let mut feats = c.reborrow().init_features(2);
-            feats.set(0, "allow_remote_config");
-            feats.set(1, "support_datagram_v2");
-            c.set_version("2026.7.3");
-            c.set_arch("linux/amd64");
-            o.set_origin_local_ip(&[10, 0, 0, 1]);
-            o.set_replace_existing(false);
-            o.set_compression_quality(0);
-            o.set_num_previous_attempts(1);
+            let mut options = parameters.reborrow().init_options();
+            let mut client = options.reborrow().init_client();
+            client.set_client_id(b"0123456789abcdef");
+            let mut features = client.reborrow().init_features(2);
+            features.set(0, "allow_remote_config");
+            features.set(1, "support_datagram_v2");
+            client.set_version("2026.7.3");
+            client.set_arch("linux/amd64");
+            options.set_origin_local_ip(&[10, 0, 0, 1]);
+            options.set_replace_existing(false);
+            options.set_compression_quality(0);
+            options.set_num_previous_attempts(1);
         }
         payload.reborrow().init_cap_table(0);
         assert_eq!(
             hex(&capnp::serialize::write_message_to_words(&message)),
             golden_hex("call")
                 .iter()
-                .map(|b| format!("{b:02x}"))
+                .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
         );
     }
     // bootstrap-return
     {
         let mut message = capnp::message::Builder::new_default();
-        let mut cap_table: capnp::private::layout::CapTable = Vec::new();
+        let mut capability_table: capnp::private::layout::CapTable = Vec::new();
         let mut root = message.init_root::<rpc_capnp::message::Builder>();
-        root.imbue_mut(&mut cap_table);
-        let mut ret = root.init_return();
-        ret.set_answer_id(0);
-        ret.set_release_param_caps(false);
-        let mut results = ret.init_results();
+        root.imbue_mut(&mut capability_table);
+        let mut return_message = root.init_return();
+        return_message.set_answer_id(0);
+        return_message.set_release_param_caps(false);
+        let mut results = return_message.init_results();
         let mut content = results.reborrow().init_content();
         content.set_as_capability(Box::new(StubHook));
-        let mut ctab = results.init_cap_table(1);
-        ctab.reborrow().get(0).set_sender_hosted(0);
+        let mut capability_descriptors = results.init_cap_table(1);
+        capability_descriptors
+            .reborrow()
+            .get(0)
+            .set_sender_hosted(0);
         assert_eq!(
             hex(&capnp::serialize::write_message_to_words(&message)),
             golden_hex("bootstrap-return")
                 .iter()
-                .map(|b| format!("{b:02x}"))
+                .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
         );
     }
@@ -158,26 +165,29 @@ fn golden_messages_match_go_reference() {
     {
         let mut message = capnp::message::Builder::new_default();
         let root = message.init_root::<rpc_capnp::message::Builder>();
-        let mut ret = root.init_return();
-        ret.set_answer_id(1);
-        ret.set_release_param_caps(false);
-        let mut res = ret.init_results();
-        let mut rres = res
+        let mut return_message = root.init_return();
+        return_message.set_answer_id(1);
+        return_message.set_release_param_caps(false);
+        let mut results = return_message.init_results();
+        let mut register_results = results
             .reborrow()
             .init_content()
             .init_as::<tunnelrpc_capnp::registration_server::register_connection_results::Builder>(
         );
-        let mut conn_resp = rres.reborrow().init_result();
-        let mut cd = conn_resp.reborrow().init_result().init_connection_details();
-        cd.set_uuid(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
-        cd.set_location_name("lhr");
-        cd.set_tunnel_is_remotely_managed(false);
-        res.reborrow().init_cap_table(0);
+        let mut connection_response = register_results.reborrow().init_result();
+        let mut connection_details = connection_response
+            .reborrow()
+            .init_result()
+            .init_connection_details();
+        connection_details.set_uuid(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        connection_details.set_location_name("lhr");
+        connection_details.set_tunnel_is_remotely_managed(false);
+        results.reborrow().init_cap_table(0);
         assert_eq!(
             hex(&capnp::serialize::write_message_to_words(&message)),
             golden_hex("register-return")
                 .iter()
-                .map(|b| format!("{b:02x}"))
+                .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
         );
     }
@@ -185,14 +195,14 @@ fn golden_messages_match_go_reference() {
     {
         let mut message = capnp::message::Builder::new_default();
         let root = message.init_root::<rpc_capnp::message::Builder>();
-        let mut f = root.init_finish();
-        f.set_question_id(1);
-        f.set_release_result_caps(false);
+        let mut finish = root.init_finish();
+        finish.set_question_id(1);
+        finish.set_release_result_caps(false);
         assert_eq!(
             hex(&capnp::serialize::write_message_to_words(&message)),
             golden_hex("finish")
                 .iter()
-                .map(|b| format!("{b:02x}"))
+                .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
         );
     }
@@ -200,20 +210,22 @@ fn golden_messages_match_go_reference() {
 
 #[tokio::test]
 async fn framing_round_trip() {
-    let (a, b) = tokio::io::duplex(4096);
-    let (mut a, mut b) = (a, TokioBridge(b));
+    let (writer_half, reader_half) = tokio::io::duplex(4096);
+    let (mut writer_half, mut reader_half) = (writer_half, TokioBridge(reader_half));
     let mut message = capnp::message::Builder::new_default();
     let root = message.init_root::<rpc_capnp::message::Builder>();
-    let mut bs = root.init_bootstrap();
-    bs.set_question_id(7);
+    let mut bootstrap = root.init_bootstrap();
+    bootstrap.set_question_id(7);
     let bytes = capnp::serialize::write_message_to_words(&message);
-    a.write_all(&bytes).await.unwrap();
+    writer_half.write_all(&bytes).await.unwrap();
 
-    let reader = libcfd_rpc::io::read_message(&mut b).await.unwrap();
+    let reader = libcfd_rpc::io::read_message(&mut reader_half)
+        .await
+        .unwrap();
     let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
     match root.reborrow().which().unwrap() {
-        rpc_capnp::message::Bootstrap(bs) => {
-            assert_eq!(bs.unwrap().get_question_id(), 7);
+        rpc_capnp::message::Bootstrap(bootstrap) => {
+            assert_eq!(bootstrap.unwrap().get_question_id(), 7);
         }
         _ => panic!("expected bootstrap"),
     }
@@ -227,12 +239,12 @@ async fn golden_messages_parse() {
     let reader = libcfd_rpc::io::read_message(&mut stream).await.unwrap();
     let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
     match root.reborrow().which().unwrap() {
-        rpc_capnp::message::Call(c) => {
-            let c = c.unwrap();
-            assert_eq!(c.get_question_id(), 1);
-            assert_eq!(c.get_interface_id(), 0xf71695ec7fe85497);
-            assert_eq!(c.get_method_id(), 0);
-            let target = c.get_target().unwrap();
+        rpc_capnp::message::Call(call) => {
+            let call = call.unwrap();
+            assert_eq!(call.get_question_id(), 1);
+            assert_eq!(call.get_interface_id(), 0xf71695ec7fe85497);
+            assert_eq!(call.get_method_id(), 0);
+            let target = call.get_target().unwrap();
             match target.reborrow().which().unwrap() {
                 rpc_capnp::message_target::ImportedCap(id) => assert_eq!(id, 0),
                 _ => panic!("expected importedCap"),
@@ -249,29 +261,29 @@ async fn golden_register_return_parses() {
     let mut stream = Cursor::new(golden_hex("register-return"));
     let reader = libcfd_rpc::io::read_message(&mut stream).await.unwrap();
     let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
-    let ret = match root.reborrow().which().unwrap() {
-        rpc_capnp::message::Return(r) => r.unwrap(),
+    let return_message = match root.reborrow().which().unwrap() {
+        rpc_capnp::message::Return(return_message) => return_message.unwrap(),
         _ => panic!("expected return"),
     };
-    assert_eq!(ret.get_answer_id(), 1);
-    let payload = match ret.reborrow().which().unwrap() {
-        rpc_capnp::return_::Results(r) => r.unwrap(),
+    assert_eq!(return_message.get_answer_id(), 1);
+    let payload = match return_message.reborrow().which().unwrap() {
+        rpc_capnp::return_::Results(results) => results.unwrap(),
         _ => panic!("expected results"),
     };
-    let rres = payload
+    let register_results = payload
         .get_content()
         .get_as::<tunnelrpc_capnp::registration_server::register_connection_results::Reader<'_>>()
         .unwrap();
-    let conn_resp = rres.reborrow().get_result().unwrap();
-    match conn_resp.reborrow().get_result().which().unwrap() {
-        tunnelrpc_capnp::connection_response::result::ConnectionDetails(d) => {
-            let d = d.unwrap();
+    let connection_response = register_results.reborrow().get_result().unwrap();
+    match connection_response.reborrow().get_result().which().unwrap() {
+        tunnelrpc_capnp::connection_response::result::ConnectionDetails(details) => {
+            let details = details.unwrap();
             assert_eq!(
-                d.get_uuid().unwrap(),
+                details.get_uuid().unwrap(),
                 &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
             );
-            assert_eq!(d.get_location_name().unwrap(), "lhr");
-            assert!(!d.get_tunnel_is_remotely_managed());
+            assert_eq!(details.get_location_name().unwrap(), "lhr");
+            assert!(!details.get_tunnel_is_remotely_managed());
         }
         _ => panic!("expected connectionDetails"),
     }
@@ -283,10 +295,10 @@ async fn golden_release_parses() {
     let reader = libcfd_rpc::io::read_message(&mut stream).await.unwrap();
     let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
     match root.reborrow().which().unwrap() {
-        rpc_capnp::message::Release(r) => {
-            let r = r.unwrap();
-            assert_eq!(r.get_id(), 0);
-            assert_eq!(r.get_reference_count(), 1);
+        rpc_capnp::message::Release(release) => {
+            let release = release.unwrap();
+            assert_eq!(release.get_id(), 0);
+            assert_eq!(release.get_reference_count(), 1);
         }
         _ => panic!("expected release"),
     }
@@ -312,7 +324,7 @@ fn golden_connect_messages_match_crate_encoding() {
         hex(&bytes),
         golden_hex("connect-request")
             .iter()
-            .map(|b| format!("{b:02x}"))
+            .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     );
 
@@ -328,7 +340,7 @@ fn golden_connect_messages_match_crate_encoding() {
         hex(&bytes),
         golden_hex("connect-response")
             .iter()
-            .map(|b| format!("{b:02x}"))
+            .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     );
 }
@@ -337,33 +349,36 @@ fn golden_connect_messages_match_crate_encoding() {
 async fn golden_connect_messages_parse() {
     let mut stream = Cursor::new(golden_hex("connect-request"));
     let reader = libcfd_rpc::io::read_message(&mut stream).await.unwrap();
-    let r = reader
+    let request = reader
         .get_root::<quic_metadata_protocol_capnp::connect_request::Reader>()
         .unwrap();
-    assert_eq!(r.get_dest().unwrap(), "http://example.com/path");
+    assert_eq!(request.get_dest().unwrap(), "http://example.com/path");
     assert_eq!(
-        r.get_type().unwrap(),
+        request.get_type().unwrap(),
         quic_metadata_protocol_capnp::ConnectionType::Http
     );
-    let md = r.get_metadata().unwrap();
-    assert_eq!(md.len(), 2);
-    assert_eq!(md.get(0).get_key().unwrap(), "HttpMethod");
-    assert_eq!(md.get(0).get_val().unwrap(), "GET");
-    assert_eq!(md.get(1).get_key().unwrap(), "HttpHost");
-    assert_eq!(md.get(1).get_val().unwrap(), "example.com");
+    let metadata = request.get_metadata().unwrap();
+    assert_eq!(metadata.len(), 2);
+    assert_eq!(metadata.get(0).get_key().unwrap(), "HttpMethod");
+    assert_eq!(metadata.get(0).get_val().unwrap(), "GET");
+    assert_eq!(metadata.get(1).get_key().unwrap(), "HttpHost");
+    assert_eq!(metadata.get(1).get_val().unwrap(), "example.com");
 
     let mut stream = Cursor::new(golden_hex("connect-response"));
     let reader = libcfd_rpc::io::read_message(&mut stream).await.unwrap();
-    let r = reader
+    let response = reader
         .get_root::<quic_metadata_protocol_capnp::connect_response::Reader>()
         .unwrap();
-    assert_eq!(r.get_error().unwrap(), "");
-    let md = r.get_metadata().unwrap();
-    assert_eq!(md.len(), 2);
-    assert_eq!(md.get(0).get_key().unwrap(), "HttpStatus");
-    assert_eq!(md.get(0).get_val().unwrap(), "200");
-    assert_eq!(md.get(1).get_key().unwrap(), "HttpHeader:content-type");
-    assert_eq!(md.get(1).get_val().unwrap(), "text/plain");
+    assert_eq!(response.get_error().unwrap(), "");
+    let metadata = response.get_metadata().unwrap();
+    assert_eq!(metadata.len(), 2);
+    assert_eq!(metadata.get(0).get_key().unwrap(), "HttpStatus");
+    assert_eq!(metadata.get(0).get_val().unwrap(), "200");
+    assert_eq!(
+        metadata.get(1).get_key().unwrap(),
+        "HttpHeader:content-type"
+    );
+    assert_eq!(metadata.get(1).get_val().unwrap(), "text/plain");
 }
 
 #[tokio::test]
@@ -375,7 +390,7 @@ async fn read_message_rejects_oversized_segment() {
     let mut stream = Cursor::new(bytes);
     match libcfd_rpc::io::read_message(&mut stream).await {
         Err(libcfd_rpc::RpcError::Protocol(_)) => {}
-        Err(e) => panic!("expected protocol error, got {e}"),
+        Err(error) => panic!("expected protocol error, got {error}"),
         Ok(_) => panic!("expected protocol error, got a message"),
     }
 }
@@ -388,7 +403,7 @@ async fn read_message_rejects_segment_count_wraparound() {
     let mut stream = Cursor::new(bytes);
     match libcfd_rpc::io::read_message(&mut stream).await {
         Err(libcfd_rpc::RpcError::Protocol(_)) => {}
-        Err(e) => panic!("expected protocol error, got {e}"),
+        Err(error) => panic!("expected protocol error, got {error}"),
         Ok(_) => panic!("expected protocol error, got a message"),
     }
 }
@@ -402,7 +417,7 @@ async fn read_message_rejects_too_many_segments() {
     let mut stream = Cursor::new(bytes);
     match libcfd_rpc::io::read_message(&mut stream).await {
         Err(libcfd_rpc::RpcError::Protocol(_)) => {}
-        Err(e) => panic!("expected protocol error, got {e}"),
+        Err(error) => panic!("expected protocol error, got {error}"),
         Ok(_) => panic!("expected protocol error, got a message"),
     }
 }
@@ -412,8 +427,8 @@ async fn read_message_handles_byte_at_a_time_writes() {
     // Writing the framed bytes one byte at a time must not corrupt framing.
     let mut message = capnp::message::Builder::new_default();
     let root = message.init_root::<rpc_capnp::message::Builder>();
-    let mut bs = root.init_bootstrap();
-    bs.set_question_id(11);
+    let mut bootstrap = root.init_bootstrap();
+    bootstrap.set_question_id(11);
     let bytes = capnp::serialize::write_message_to_words(&message);
     let mut stream = Cursor::new(Vec::new());
     for byte in &bytes {
@@ -428,8 +443,8 @@ async fn read_message_handles_byte_at_a_time_writes() {
     let reader = libcfd_rpc::io::read_message(&mut cursor).await.unwrap();
     let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
     match root.reborrow().which().unwrap() {
-        rpc_capnp::message::Bootstrap(bs) => {
-            assert_eq!(bs.unwrap().get_question_id(), 11);
+        rpc_capnp::message::Bootstrap(bootstrap) => {
+            assert_eq!(bootstrap.unwrap().get_question_id(), 11);
         }
         _ => panic!("expected bootstrap"),
     }
@@ -440,23 +455,25 @@ async fn read_message_handles_tiny_buffer_reads() {
     // A 1-byte duplex forces every poll_read to return at most one byte;
     // read_exact must reassemble the message regardless. The writer runs as
     // a task so it can drain while the reader fills its buffer.
-    let (a, b) = tokio::io::duplex(1);
-    let mut b = TokioBridge(b);
+    let (writer_half, reader_half) = tokio::io::duplex(1);
+    let mut reader_half = TokioBridge(reader_half);
     let mut message = capnp::message::Builder::new_default();
     let root = message.init_root::<rpc_capnp::message::Builder>();
-    let mut bs = root.init_bootstrap();
-    bs.set_question_id(3);
+    let mut bootstrap = root.init_bootstrap();
+    bootstrap.set_question_id(3);
     let bytes = capnp::serialize::write_message_to_words(&message);
     let writer = tokio::spawn(async move {
-        let mut a = a;
-        a.write_all(&bytes).await.unwrap();
+        let mut writer_half = writer_half;
+        writer_half.write_all(&bytes).await.unwrap();
     });
 
-    let reader = libcfd_rpc::io::read_message(&mut b).await.unwrap();
+    let reader = libcfd_rpc::io::read_message(&mut reader_half)
+        .await
+        .unwrap();
     let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
     match root.reborrow().which().unwrap() {
-        rpc_capnp::message::Bootstrap(bs) => {
-            assert_eq!(bs.unwrap().get_question_id(), 3);
+        rpc_capnp::message::Bootstrap(bootstrap) => {
+            assert_eq!(bootstrap.unwrap().get_question_id(), 3);
         }
         _ => panic!("expected bootstrap"),
     }
@@ -472,12 +489,12 @@ async fn read_message_multi_segment_round_trip() {
     let mut call = root.init_call();
     call.set_question_id(9);
     let mut payload = call.reborrow().init_params();
-    let mut params = payload
+    let mut parameters = payload
         .reborrow()
         .init_content()
         .init_as::<tunnelrpc_capnp::registration_server::register_connection_params::Builder>(
     );
-    let mut authentication = params.reborrow().init_auth();
+    let mut authentication = parameters.reborrow().init_auth();
     authentication.set_account_tag("a".repeat(200));
     authentication.set_tunnel_secret(&[7u8; 32]);
     payload.reborrow().init_cap_table(0);
@@ -493,16 +510,16 @@ async fn read_message_multi_segment_round_trip() {
     let reader = libcfd_rpc::io::read_message(&mut stream).await.unwrap();
     let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
     match root.reborrow().which().unwrap() {
-        rpc_capnp::message::Call(c) => {
-            let c = c.unwrap();
-            assert_eq!(c.get_question_id(), 9);
-            let payload = c.get_params().unwrap();
-            let params = payload
+        rpc_capnp::message::Call(call) => {
+            let call = call.unwrap();
+            assert_eq!(call.get_question_id(), 9);
+            let payload = call.get_params().unwrap();
+            let parameters = payload
                 .get_content()
                 .get_as::<tunnelrpc_capnp::registration_server::register_connection_params::Reader<'_>>(
                 )
                 .unwrap();
-            let authentication = params.get_auth().unwrap();
+            let authentication = parameters.get_auth().unwrap();
             assert_eq!(
                 authentication.get_account_tag().unwrap().to_str().unwrap(),
                 &"a".repeat(200)
@@ -521,7 +538,7 @@ async fn read_message_truncated_header_yields_eof() {
     let mut stream = Cursor::new(bytes);
     match libcfd_rpc::io::read_message(&mut stream).await {
         Err(libcfd_rpc::RpcError::Eof) => {}
-        Err(e) => panic!("expected eof, got {e}"),
+        Err(error) => panic!("expected eof, got {error}"),
         Ok(_) => panic!("expected eof, got a message"),
     }
 }
@@ -537,7 +554,7 @@ async fn read_message_truncated_body_yields_eof() {
     let mut stream = Cursor::new(bytes);
     match libcfd_rpc::io::read_message(&mut stream).await {
         Err(libcfd_rpc::RpcError::Eof) => {}
-        Err(e) => panic!("expected eof, got {e}"),
+        Err(error) => panic!("expected eof, got {error}"),
         Ok(_) => panic!("expected eof, got a message"),
     }
 }
@@ -553,7 +570,7 @@ async fn read_message_rejects_corrupt_segment_count() {
     let mut stream = Cursor::new(bytes);
     match libcfd_rpc::io::read_message(&mut stream).await {
         Err(libcfd_rpc::RpcError::Eof) => {}
-        Err(e) => panic!("expected eof, got {e}"),
+        Err(error) => panic!("expected eof, got {error}"),
         Ok(_) => panic!("expected eof, got a message"),
     }
 }

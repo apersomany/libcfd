@@ -34,7 +34,7 @@ impl HttpOrigin for HelloOrigin {
 }
 
 /// Answers the websocket handshake and echoes the raw stream through a
-/// loopback TCP connection to `addr`.
+/// loopback TCP connection to `address`.
 #[derive(Clone)]
 struct EchoWebSocketOrigin {
     address: std::net::SocketAddr,
@@ -44,15 +44,15 @@ impl StreamOrigin<WebSocketResponder> for EchoWebSocketOrigin {
     fn connect(&self, request: Request, respond: WebSocketResponder) {
         let address = self.address;
         tokio::spawn(async move {
-            let sock = match tokio::net::TcpStream::connect(address).await {
-                Ok(sock) => sock,
-                Err(e) => return respond.fail(format!("{e}")),
+            let socket = match tokio::net::TcpStream::connect(address).await {
+                Ok(socket) => socket,
+                Err(error) => return respond.fail(format!("{error}")),
             };
             let mut headers = http::HeaderMap::new();
             let key = request
                 .headers
                 .get("sec-websocket-key")
-                .and_then(|v| v.to_str().ok())
+                .and_then(|value| value.to_str().ok())
                 .unwrap_or("");
             headers.insert(
                 http::header::SEC_WEBSOCKET_ACCEPT,
@@ -64,7 +64,7 @@ impl StreamOrigin<WebSocketResponder> for EchoWebSocketOrigin {
                     headers,
                     Body::empty(),
                 ),
-                origin: Stream::from_io(sock.compat()),
+                origin: Stream::from_io(socket.compat()),
             });
         });
     }
@@ -77,14 +77,18 @@ struct VirtualEchoOrigin;
 
 impl StreamOrigin<TcpResponder> for VirtualEchoOrigin {
     fn connect(&self, _request: Request, respond: TcpResponder) {
-        let (mut app_end, libcfd_end) = tokio::io::duplex(64 * 1024);
+        let (mut application_end, libcfd_end) = tokio::io::duplex(64 * 1024);
         tokio::spawn(async move {
             let mut buffer = [0u8; 8192];
             loop {
-                match app_end.read(&mut buffer).await {
+                match application_end.read(&mut buffer).await {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if app_end.write_all(&buffer[..n]).await.is_err() {
+                    Ok(bytes_read) => {
+                        if application_end
+                            .write_all(&buffer[..bytes_read])
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -108,13 +112,13 @@ async fn main() -> Result<(), libcfd::Error> {
     let address = listener.local_addr()?;
     tokio::spawn(async move {
         loop {
-            let (mut sock, _) = match listener.accept().await {
-                Ok(v) => v,
+            let (mut socket, _) = match listener.accept().await {
+                Ok(accepted) => accepted,
                 Err(_) => break,
             };
             tokio::spawn(async move {
-                let (mut r, mut w) = sock.split();
-                let _ = tokio::io::copy(&mut r, &mut w).await;
+                let (mut read_half, mut write_half) = socket.split();
+                let _ = tokio::io::copy(&mut read_half, &mut write_half).await;
             });
         }
     });

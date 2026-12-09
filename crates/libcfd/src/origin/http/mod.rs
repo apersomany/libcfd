@@ -34,7 +34,7 @@ where
     }
 }
 
-#[cfg(all(test, edge_conn))]
+#[cfg(all(test, edge_connection))]
 mod tests {
     use futures_util::io::AsyncReadExt;
 
@@ -54,8 +54,8 @@ mod tests {
                 loop {
                     match request.body.read(&mut chunk).await {
                         Ok(0) => break,
-                        Ok(n) => bytes.extend_from_slice(&chunk[..n]),
-                        Err(e) => return respond.fail(format!("read failed: {e}")),
+                        Ok(bytes_read) => bytes.extend_from_slice(&chunk[..bytes_read]),
+                        Err(error) => return respond.fail(format!("read failed: {error}")),
                     }
                 }
                 respond.send(Response::new(

@@ -48,8 +48,8 @@ pub async fn read_message<S: AsyncStream + Unpin>(
         let header_size = (4 + 4 * segment_count + 7) & !7;
         let mut sizes = vec![0u8; header_size - 8];
         read_exact(stream, &mut sizes).await?;
-        for i in 1..segment_count {
-            let offset = (i - 1) * 4;
+        for index in 1..segment_count {
+            let offset = (index - 1) * 4;
             let length =
                 u32::from_le_bytes(sizes[offset..offset + 4].try_into().expect("4 bytes")) as usize;
             total_words = total_words.saturating_add(length);
@@ -92,23 +92,24 @@ pub async fn write_raw<S: AsyncStream + Unpin>(stream: &mut S, bytes: &[u8]) -> 
 
 async fn read_exact<S: AsyncRead + Unpin>(stream: &mut S, mut buffer: &mut [u8]) -> Result<()> {
     while !buffer.is_empty() {
-        let n = poll_fn(|cx| Pin::new(&mut *stream).poll_read(cx, buffer)).await?;
-        if n == 0 {
+        let bytes_read =
+            poll_fn(|context| Pin::new(&mut *stream).poll_read(context, buffer)).await?;
+        if bytes_read == 0 {
             return Err(RpcError::Eof);
         }
-        let tmp = buffer;
-        buffer = &mut tmp[n..];
+        buffer = &mut buffer[bytes_read..];
     }
     Ok(())
 }
 
 async fn write_all<S: AsyncWrite + Unpin>(stream: &mut S, mut buffer: &[u8]) -> Result<()> {
     while !buffer.is_empty() {
-        let n = poll_fn(|cx| Pin::new(&mut *stream).poll_write(cx, buffer)).await?;
-        if n == 0 {
+        let bytes_written =
+            poll_fn(|context| Pin::new(&mut *stream).poll_write(context, buffer)).await?;
+        if bytes_written == 0 {
             return Err(RpcError::Protocol("write returned zero bytes".into()));
         }
-        buffer = &buffer[n..];
+        buffer = &buffer[bytes_written..];
     }
     Ok(())
 }
