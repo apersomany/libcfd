@@ -7,12 +7,14 @@
 
 use boring::ssl::{SslContextBuilder, SslMethod, SslVerifyMode};
 use boring::x509::X509;
+use rustls_pki_types::CertificateDer;
+use rustls_pki_types::pem::PemObject;
 
 use crate::edge::transport::roots;
 use crate::error::{Error, Result};
 
 /// Builds a `quiche::Config` for a client connection to the edge.
-pub(crate) fn client_config(ca_certificate_pem: Option<&[u8]>) -> Result<quiche::Config> {
+pub(crate) fn client_configuration(ca_certificate_pem: Option<&[u8]>) -> Result<quiche::Config> {
     let mut builder = SslContextBuilder::new(SslMethod::tls_client())
         .map_err(|error| Error::tls(error.to_string()))?;
     builder.set_verify(SslVerifyMode::PEER);
@@ -48,38 +50,14 @@ pub(crate) fn client_config(ca_certificate_pem: Option<&[u8]>) -> Result<quiche:
     Ok(configuration)
 }
 
+/// Adds every certificate in a PEM bundle, skipping blocks that do not parse
+/// so one bad entry in a system bundle does not disable the rest.
 fn add_system_pem_certificates(store: &mut boring::x509::store::X509StoreBuilderRef, pem: &[u8]) {
-    const BEGIN_MARKER: &[u8] = b"-----BEGIN ";
-    const END_MARKER: &[u8] = b"-----END ";
-    let mut offset = 0;
-    while let Some(begin_relative) = find_subslice(&pem[offset..], BEGIN_MARKER) {
-        let begin = offset + begin_relative;
-        let after_begin = begin + BEGIN_MARKER.len();
-        let Some(end_relative) = find_subslice(&pem[after_begin..], END_MARKER) else {
-            break;
-        };
-        if let Some(next_begin_relative) =
-            find_subslice(&pem[after_begin..after_begin + end_relative], BEGIN_MARKER)
-        {
-            offset = after_begin + next_begin_relative;
-            continue;
-        }
-        let end_line_start = after_begin + end_relative;
-        let end = match find_subslice(&pem[end_line_start..], b"\n") {
-            Some(newline) => end_line_start + newline + 1,
-            None => pem.len(),
-        };
-        if let Ok(certificate) = X509::from_pem(&pem[begin..end]) {
+    for der in CertificateDer::pem_slice_iter(pem).flatten() {
+        if let Ok(certificate) = X509::from_der(&der) {
             let _ = store.add_cert(certificate);
         }
-        offset = end;
     }
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 #[cfg(test)]

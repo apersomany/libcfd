@@ -32,7 +32,7 @@ named-tunnel = ["dep:serde", "dep:serde_json", "dep:uuid"]
 # The backends are mutually exclusive: quiche wins when both are enabled.
 quic-edge = ["quic-edge-quinn"]
 quic-edge-quinn = ["dep:quinn", "dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
-quic-edge-quiche = ["dep:quiche", "dep:boring"]
+quic-edge-quiche = ["dep:quiche", "dep:boring", "dep:rustls-pki-types"]
 # HTTP/2 edge transport.
 h2-edge = [
     "dep:h2",
