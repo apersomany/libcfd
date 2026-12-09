@@ -6,9 +6,8 @@ use std::time::Duration;
 /// The reconnect delay for a failed attempt.
 pub(crate) fn retry_delay(retries: u32, base: Duration) -> Duration {
     let exponent = retries.min(30);
-    let maximum_nanos = (base.as_nanos() as u64)
-        .saturating_mul(1u64 << exponent)
-        .min(1u64 << 62);
+    let base_nanos = u64::try_from(base.as_nanos()).unwrap_or(u64::MAX);
+    let maximum_nanos = base_nanos.saturating_mul(1u64 << exponent).min(1u64 << 62);
     if maximum_nanos == 0 {
         return Duration::ZERO;
     }
@@ -38,5 +37,26 @@ mod tests {
     #[test]
     fn zero_base_backoff_is_instant() {
         assert_eq!(retry_delay(5, Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn large_base_duration_saturates_instead_of_truncating() {
+        let two_pow_64: u128 = 1u128 << 64;
+        let base = Duration::new(
+            (two_pow_64 / 1_000_000_000) as u64,
+            (two_pow_64 % 1_000_000_000) as u32,
+        );
+        assert_eq!(base.as_nanos(), two_pow_64);
+        let maximum = Duration::from_nanos(1u64 << 62);
+        let mut observed_nonzero = false;
+        for _ in 0..4 {
+            let delay = retry_delay(0, base);
+            assert!(delay < maximum);
+            if delay > Duration::ZERO {
+                observed_nonzero = true;
+            }
+        }
+        assert!(observed_nonzero);
+        assert!(retry_delay(30, Duration::MAX) < maximum);
     }
 }

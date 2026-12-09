@@ -59,37 +59,33 @@ pub(crate) struct H2EdgeConnection {
 }
 
 impl H2EdgeConnection {
-    /// Dials the edge and completes the TLS + HTTP/2 handshakes. Returns the
-    /// connection and the local socket IP (for `originLocalIp`).
+    /// Dials the edge and completes the TLS + HTTP/2 handshakes.
     pub(crate) async fn connect(
         peer: SocketAddr,
         ca_cert_pem: Option<&[u8]>,
-    ) -> Result<(H2EdgeConnection, Vec<u8>)> {
+    ) -> Result<H2EdgeConnection> {
         let configuration = tls::tls_client_config(ca_cert_pem)?;
         let connector = tokio_rustls::TlsConnector::from(Arc::new(configuration));
 
         let tcp = TcpStream::connect(peer).await?;
         let local_ip = control::peer_ip_bytes(&tcp.local_addr()?);
         let server_name = rustls_pki_types::ServerName::try_from(EDGE_H2_SNI.to_string())
-            .map_err(|e| Error::h2(format!("invalid edge sni: {e}")))?;
+            .map_err(|error| Error::h2(format!("invalid edge sni: {error}")))?;
         let tls = connector
             .connect(server_name, tcp)
             .await
-            .map_err(|e| Error::h2(format!("tls handshake failed: {e}")))?;
+            .map_err(|error| Error::h2(format!("tls handshake failed: {error}")))?;
 
         let mut builder = h2::server::Builder::new();
         builder.max_concurrent_streams(u32::MAX);
         let connection = builder
             .handshake(tls)
             .await
-            .map_err(|e| Error::h2(format!("http2 handshake failed: {e}")))?;
-        Ok((
-            H2EdgeConnection {
-                connection,
-                local_ip: local_ip.clone(),
-            },
+            .map_err(|error| Error::h2(format!("http2 handshake failed: {error}")))?;
+        Ok(H2EdgeConnection {
+            connection,
             local_ip,
-        ))
+        })
     }
 
     /// Serves the connection until the edge closes it or shutdown fires:
@@ -104,7 +100,7 @@ impl H2EdgeConnection {
     pub(crate) async fn serve(mut self, shared: Arc<H2Shared>) -> Result<()> {
         let (registration_tx, mut registration_rx) = tokio::sync::oneshot::channel();
         let mut registration_tx = Some(registration_tx);
-        let mut control_task: Option<crate::edge::OwnedTask<Result<()>>> = None;
+        let mut control_task: Option<crate::edge::OwnedTask<()>> = None;
         let mut registration_done = false;
         let mut unregistering = false;
         let mut control_joined = false;

@@ -22,8 +22,17 @@ pub(crate) use quiche::{QuicConnection, QuicStream};
 #[cfg(quic_quinn)]
 pub(crate) use quinn::{QuicConnection, QuicStream};
 
+use std::time::Duration;
+
 /// TLS server name used for the QUIC edge connection (cloudflared uses the
 /// same value).
 pub(crate) const EDGE_SNI: &str = "quic.cftunnel.com";
 /// ALPN protocol advertised on the QUIC edge connection.
 pub(crate) const EDGE_ALPN: &[u8] = b"argotunnel";
+
+pub(crate) const MAXIMUM_DATAGRAM_SIZE: u16 = 1350;
+pub(crate) const MAXIMUM_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const STREAM_RECEIVE_WINDOW: u64 = 512 * 1024;
+pub(crate) const CONNECTION_RECEIVE_WINDOW: u64 = 2 * 1024 * 1024;
+pub(crate) const MAXIMUM_INCOMING_STREAMS: u64 = 256;

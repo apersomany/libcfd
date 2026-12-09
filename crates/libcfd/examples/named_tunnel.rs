@@ -218,14 +218,16 @@ async fn main() -> Result<(), libcfd::Error> {
         }
     });
 
-    connector
+    let run_result = connector
         .run(
             Tunnel::named(tunnel),
             libcfd::Origin::http(origin.clone()),
             shutdown,
         )
-        .await?;
+        .await;
+    verify.abort();
     let _ = verify.await;
+    run_result?;
     println!(
         "tunnel run ended; origin served {} request(s)",
         origin.served.load(Ordering::SeqCst)

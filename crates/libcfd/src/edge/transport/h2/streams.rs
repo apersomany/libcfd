@@ -79,7 +79,8 @@ async fn handle_h2_websocket(
         ReceiveStreamReader::new(body),
         SendStreamWriter::new(send),
     )
-    .await
+    .await;
+    Ok(())
 }
 
 async fn handle_h2_tcp(
@@ -121,7 +122,8 @@ async fn handle_h2_tcp(
         ReceiveStreamReader::new(body),
         SendStreamWriter::new(send),
     )
-    .await
+    .await;
+    Ok(())
 }
 
 async fn handle_h2_configuration(

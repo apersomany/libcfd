@@ -57,7 +57,7 @@ impl<S: AsyncStream + Unpin> RpcClient<S> {
         self.next_question += 1;
 
         tracing::trace!(question, "sending bootstrap");
-        let bytes = build_bootstrap(question)?;
+        let bytes = build_bootstrap(question);
         crate::io::write_raw(&mut self.stream, &bytes).await?;
         let reader = read_message(&mut self.stream).await?;
         let outcome = decode_bootstrap(&reader, question)?;
@@ -178,7 +178,7 @@ impl<S: AsyncStream + Unpin> RpcClient<S> {
     /// Sends `Message::finish` for a resolved or failed question. Capnp-go
     /// sends `releaseResultCaps: true` when the return was an exception.
     async fn send_finish(&mut self, question: u32, release_result_caps: bool) -> Result<()> {
-        let bytes = build_finish(question, release_result_caps)?;
+        let bytes = build_finish(question, release_result_caps);
         crate::io::write_raw(&mut self.stream, &bytes).await
     }
 
@@ -187,7 +187,7 @@ impl<S: AsyncStream + Unpin> RpcClient<S> {
     /// capnp-go sends when a registration client is closed.
     pub async fn close(mut self) -> Result<S> {
         if self.has_bootstrap {
-            let bytes = build_release(0, 1)?;
+            let bytes = build_release(0, 1);
             crate::io::write_raw(&mut self.stream, &bytes).await?;
             self.has_bootstrap = false;
         }
@@ -264,12 +264,12 @@ fn expect_return<'a>(
     }
 }
 
-fn build_bootstrap(question: u32) -> Result<Vec<u8>> {
+fn build_bootstrap(question: u32) -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
     let root = message.init_root::<rpc_capnp::message::Builder>();
-    let mut bs = root.init_bootstrap();
-    bs.set_question_id(question);
-    Ok(crate::io::serialize_message(&message))
+    let mut bootstrap = root.init_bootstrap();
+    bootstrap.set_question_id(question);
+    crate::io::serialize_message(&message)
 }
 
 fn build_call<F>(
@@ -296,22 +296,22 @@ where
     Ok(crate::io::serialize_message(&message))
 }
 
-fn build_finish(question: u32, release_result_caps: bool) -> Result<Vec<u8>> {
-    let mut finish = capnp::message::Builder::new_default();
-    let froot = finish.init_root::<rpc_capnp::message::Builder>();
-    let mut f = froot.init_finish();
-    f.set_question_id(question);
-    f.set_release_result_caps(release_result_caps);
-    Ok(crate::io::serialize_message(&finish))
-}
-
-fn build_release(identifier: u32, reference_count: u32) -> Result<Vec<u8>> {
+fn build_finish(question: u32, release_result_caps: bool) -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
     let root = message.init_root::<rpc_capnp::message::Builder>();
-    let mut rel = root.init_release();
-    rel.set_id(identifier);
-    rel.set_reference_count(reference_count);
-    Ok(crate::io::serialize_message(&message))
+    let mut finish = root.init_finish();
+    finish.set_question_id(question);
+    finish.set_release_result_caps(release_result_caps);
+    crate::io::serialize_message(&message)
+}
+
+fn build_release(identifier: u32, reference_count: u32) -> Vec<u8> {
+    let mut message = capnp::message::Builder::new_default();
+    let root = message.init_root::<rpc_capnp::message::Builder>();
+    let mut release = root.init_release();
+    release.set_id(identifier);
+    release.set_reference_count(reference_count);
+    crate::io::serialize_message(&message)
 }
 
 /// Replies to a call with an `unimplemented` exception, mirroring what
@@ -321,21 +321,21 @@ pub async fn send_exception<S: AsyncStream + Unpin>(
     question_identifier: u32,
     reason: &str,
 ) -> Result<()> {
-    let bytes = build_exception(question_identifier, reason)?;
+    let bytes = build_exception(question_identifier, reason);
     crate::io::write_raw(stream, &bytes).await
 }
 
 /// Builds the framed bytes for an `unimplemented` exception return,
 /// mirroring what capnp-go sends when a server does not implement a method.
-pub(crate) fn build_exception(question_identifier: u32, reason: &str) -> Result<Vec<u8>> {
+pub(crate) fn build_exception(question_identifier: u32, reason: &str) -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
     let root = message.init_root::<rpc_capnp::message::Builder>();
-    let mut ret = root.init_return();
-    ret.set_answer_id(question_identifier);
-    let mut exc = ret.init_exception();
-    exc.set_reason(reason);
-    exc.set_type(rpc_capnp::exception::Type::Unimplemented);
-    Ok(crate::io::serialize_message(&message))
+    let mut return_message = root.init_return();
+    return_message.set_answer_id(question_identifier);
+    let mut exception = return_message.init_exception();
+    exception.set_reason(reason);
+    exception.set_type(rpc_capnp::exception::Type::Unimplemented);
+    crate::io::serialize_message(&message)
 }
 
 /// A summary of an incoming RPC message, sufficient for a server to dispatch.

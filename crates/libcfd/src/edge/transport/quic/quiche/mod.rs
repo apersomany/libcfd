@@ -14,17 +14,13 @@ use tokio::sync::{Notify, watch};
 
 use crate::error::{Error, Result};
 
-use super::{EDGE_ALPN, EDGE_SNI};
+use super::{
+    CONNECTION_RECEIVE_WINDOW, EDGE_ALPN, EDGE_SNI, KEEPALIVE_INTERVAL, MAXIMUM_DATAGRAM_SIZE,
+    MAXIMUM_IDLE_TIMEOUT, MAXIMUM_INCOMING_STREAMS, STREAM_RECEIVE_WINDOW,
+};
 
 pub(crate) use stream::QuicStream;
 
-const MAXIMUM_DATAGRAM_SIZE: usize = 1350;
-const MAXIMUM_IDLE_TIMEOUT_MS: u64 = 5_000;
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
-const STREAM_RECEIVE_WINDOW: u64 = 512 * 1024;
-const CONNECTION_RECEIVE_WINDOW: u64 = 2 * 1024 * 1024;
-// Tuned for high throughput with ultra-low memory (< 3MB)
-const MAXIMUM_INCOMING_STREAMS: u64 = 256;
 pub(crate) struct Inner {
     pub(crate) connection: quiche::Connection,
     pub(crate) read_wakers: HashMap<u64, Waker>,
@@ -67,9 +63,11 @@ impl QuicConnection {
 
         let mut configuration = tls::client_config(ca_cert_pem)?;
         configuration.set_application_protos(&[EDGE_ALPN])?;
-        configuration.set_max_idle_timeout(MAXIMUM_IDLE_TIMEOUT_MS);
-        configuration.set_max_recv_udp_payload_size(MAXIMUM_DATAGRAM_SIZE);
-        configuration.set_max_send_udp_payload_size(MAXIMUM_DATAGRAM_SIZE);
+        configuration.set_max_idle_timeout(
+            u64::try_from(MAXIMUM_IDLE_TIMEOUT.as_millis()).expect("idle timeout fits"),
+        );
+        configuration.set_max_recv_udp_payload_size(usize::from(MAXIMUM_DATAGRAM_SIZE));
+        configuration.set_max_send_udp_payload_size(usize::from(MAXIMUM_DATAGRAM_SIZE));
         configuration.set_initial_max_data(CONNECTION_RECEIVE_WINDOW);
         configuration.set_initial_max_stream_data_bidi_local(STREAM_RECEIVE_WINDOW);
         configuration.set_initial_max_stream_data_bidi_remote(STREAM_RECEIVE_WINDOW);
@@ -117,20 +115,22 @@ impl QuicConnection {
     async fn wait_established(&self) -> Result<()> {
         let mut rx = self.sequence_tx.subscribe();
         loop {
-            let state = {
-                let g = self.inner.lock().unwrap();
-                (g.established, g.closed, g.close_reason.clone())
+            let (established, closed, close_reason) = {
+                let guard = self.inner.lock().unwrap();
+                (guard.established, guard.closed, guard.close_reason.clone())
             };
-            if state.1 {
+            if closed {
                 return Err(Error::quic(format!(
                     "connection closed during handshake: {}",
-                    state.2.unwrap_or_else(|| "closed".into())
+                    close_reason.unwrap_or_else(|| "closed".into())
                 )));
             }
-            if state.0 {
+            if established {
                 return Ok(());
             }
-            let _ = rx.changed().await;
+            rx.changed()
+                .await
+                .map_err(|_| Error::quic("connection driver stopped during handshake"))?;
         }
     }
 
@@ -212,6 +212,8 @@ impl QuicConnection {
     }
 }
 
+const WRITER_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
 pub(crate) async fn drive(
     socket: UdpSocket,
     inner: Arc<Mutex<Inner>>,
@@ -219,9 +221,10 @@ pub(crate) async fn drive(
     sequence_tx: watch::Sender<u64>,
 ) {
     let mut receive_buffer = vec![0u8; 65535];
-    let mut send_buffer = vec![0u8; MAXIMUM_DATAGRAM_SIZE];
+    let mut send_buffer = vec![0u8; usize::from(MAXIMUM_DATAGRAM_SIZE)];
     let mut sequence: u64 = 0;
     let mut last_keepalive = std::time::Instant::now();
+    let mut last_writer_retry = std::time::Instant::now();
     loop {
         // Send a PING each keepalive interval so the edge does not treat the connection as idle (cloudflared's KeepAlivePeriod is 1s).
         if last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
@@ -264,13 +267,39 @@ pub(crate) async fn drive(
         };
         tokio::pin!(sleep);
         // Periodic kick retries blocked writers and flushes buffered data even when the peer sends no packets.
-        let kick = tokio::time::sleep(Duration::from_millis(50));
+        let kick = tokio::time::sleep(WRITER_RETRY_INTERVAL);
         tokio::pin!(kick);
         let mut read_packets = false;
         tokio::select! {
             _ = &mut notified => {}
             result = socket.readable() => {
-                if result.is_err() {
+                if let Err(error) = result {
+                    let (wake_read, wake_write) = {
+                        let mut guard = inner.lock().unwrap();
+                        guard.closed = true;
+                        guard
+                            .close_reason
+                            .get_or_insert_with(|| format!("udp socket error: {error}"));
+                        (
+                            guard
+                                .read_wakers
+                                .drain()
+                                .map(|(_, waker)| waker)
+                                .collect::<Vec<_>>(),
+                            guard
+                                .write_wakers
+                                .drain()
+                                .map(|(_, waker)| waker)
+                                .collect::<Vec<_>>(),
+                        )
+                    };
+                    for waker in wake_read {
+                        waker.wake();
+                    }
+                    for waker in wake_write {
+                        waker.wake();
+                    }
+                    let _ = sequence_tx.send(sequence.wrapping_add(1));
                     break;
                 }
                 read_packets = true;
@@ -310,65 +339,62 @@ pub(crate) async fn drive(
         let mut wake_read = Vec::new();
         let mut wake_write = Vec::new();
         let closed = {
-            let mut g = inner.lock().unwrap();
-            if !g.established && g.connection.is_established() {
-                g.established = true;
+            let mut guard = inner.lock().unwrap();
+            if !guard.established && guard.connection.is_established() {
+                guard.established = true;
             }
-            for identifier in g.connection.readable() {
-                if let Some(w) = g.read_wakers.remove(&identifier) {
-                    wake_read.push(w);
+            for identifier in guard.connection.readable() {
+                if let Some(waker) = guard.read_wakers.remove(&identifier) {
+                    wake_read.push(waker);
                 }
             }
-            for identifier in g.connection.writable() {
-                if let Some(w) = g.write_wakers.remove(&identifier) {
-                    wake_write.push(w);
+            for identifier in guard.connection.writable() {
+                if let Some(waker) = guard.write_wakers.remove(&identifier) {
+                    wake_write.push(waker);
                 }
             }
-            // Wake blocked writers periodically; they re-check under the lock.
-            for w in g.write_wakers.values() {
-                wake_write.push(w.clone());
+            // quiche's writable() can miss writers blocked on connection-level flow
+            // control, so retry every blocked writer at a fixed interval, measured
+            // by time rather than by the kick timer, which steady traffic keeps
+            // resetting.
+            if last_writer_retry.elapsed() >= WRITER_RETRY_INTERVAL {
+                wake_write.extend(guard.write_wakers.drain().map(|(_, waker)| waker));
+                last_writer_retry = std::time::Instant::now();
             }
-            g.write_wakers.clear();
             // The local stop signal must not skip quiche's close-frame flush and draining.
-            let closed = g.connection.is_closed();
+            let closed = guard.connection.is_closed();
             if closed {
-                g.closed = true;
-                g.timed_out = g.connection.is_timed_out();
-                g.close_reason = Some(
-                    g.connection
+                guard.closed = true;
+                guard.timed_out = guard.connection.is_timed_out();
+                guard.close_reason = Some(
+                    guard
+                        .connection
                         .peer_error()
-                        .map(|e| format!("{e:?}"))
+                        .map(|error| format!("{error:?}"))
                         .unwrap_or_else(|| {
-                            if g.timed_out {
+                            if guard.timed_out {
                                 "idle timeout".into()
                             } else {
                                 "connection closed".into()
                             }
                         }),
                 );
+                wake_read.extend(guard.read_wakers.drain().map(|(_, waker)| waker));
+                wake_write.extend(guard.write_wakers.drain().map(|(_, waker)| waker));
             }
             closed
         };
-        for w in wake_read {
-            w.wake();
+        for waker in wake_read {
+            waker.wake();
         }
-        for w in wake_write {
-            w.wake();
+        for waker in wake_write {
+            waker.wake();
         }
         if closed {
-            let mut g = inner.lock().unwrap();
-            for w in g.read_wakers.values() {
-                w.wake_by_ref();
-            }
-            for w in g.write_wakers.values() {
-                w.wake_by_ref();
-            }
-            g.read_wakers.clear();
-            g.write_wakers.clear();
             let _ = sequence_tx.send(sequence.wrapping_add(1));
             break;
         }
-        // Bump sequence every loop so watch subscribers (wait_established, serve_requests) wake and re-check state.
+        // Bump sequence every loop so watch subscribers (wait_established, accept_stream) wake and re-check state.
         sequence = sequence.wrapping_add(1);
         let _ = sequence_tx.send(sequence);
     }

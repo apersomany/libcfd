@@ -2,7 +2,6 @@
 
 use futures_util::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::error::Result;
 use crate::origin::stream::Stream;
 
 /// Pumps bytes in both directions between an origin stream and the edge
@@ -12,7 +11,7 @@ use crate::origin::stream::Stream;
 /// its own destination write side when the source ends, and the other
 /// direction keeps pumping until it ends as well.
 #[cfg_attr(not(edge_conn), allow(dead_code))]
-pub(crate) async fn pump<R, W>(origin: Stream, edge_read: R, edge_write: W) -> Result<()>
+pub(crate) async fn pump<R, W>(origin: Stream, edge_read: R, edge_write: W)
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -22,8 +21,8 @@ where
     let mut edge_write = edge_write;
     let mut edge_done = false;
     let mut origin_done = false;
-    let mut edge_buffer = [0u8; 8192];
-    let mut origin_buffer = [0u8; 8192];
+    let mut edge_buffer = vec![0u8; 8192].into_boxed_slice();
+    let mut origin_buffer = vec![0u8; 8192].into_boxed_slice();
     loop {
         if edge_done && origin_done {
             break;
@@ -35,14 +34,14 @@ where
                         edge_done = true;
                         let _ = origin_write.close().await;
                     }
-                    Ok(n) => {
-                        if let Err(e) = origin_write.write_all(&edge_buffer[..n]).await {
-                            tracing::debug!("origin write failed: {e}");
+                    Ok(bytes_read) => {
+                        if let Err(error) = origin_write.write_all(&edge_buffer[..bytes_read]).await {
+                            tracing::debug!("origin write failed: {error}");
                             edge_done = true;
                         }
                     }
-                    Err(e) => {
-                        tracing::debug!("edge read failed: {e}");
+                    Err(error) => {
+                        tracing::debug!("edge read failed: {error}");
                         edge_done = true;
                     }
                 }
@@ -53,28 +52,26 @@ where
                         origin_done = true;
                         let _ = edge_write.close().await;
                     }
-                    Ok(n) => {
-                        if let Err(e) = edge_write.write_all(&origin_buffer[..n]).await {
-                            tracing::debug!("edge write failed: {e}");
+                    Ok(bytes_read) => {
+                        if let Err(error) = edge_write.write_all(&origin_buffer[..bytes_read]).await {
+                            tracing::debug!("edge write failed: {error}");
                             origin_done = true;
                         }
                     }
-                    Err(e) => {
-                        tracing::debug!("origin read failed: {e}");
+                    Err(error) => {
+                        tracing::debug!("origin read failed: {error}");
                         origin_done = true;
                     }
                 }
             }
         }
     }
-    Ok(())
 }
 
 /// Computes the RFC 6455 `Sec-WebSocket-Accept` value for a challenge key.
 ///
 /// Consumers implementing [`StreamOrigin<WebSocketResponder>`](crate::StreamOrigin) use
 /// this to answer the handshake in their `connect` method.
-#[cfg_attr(not(h2_any), allow(dead_code))]
 pub fn websocket_accept(challenge_key: &str) -> String {
     use base64::Engine as _;
     use sha1::{Digest, Sha1};

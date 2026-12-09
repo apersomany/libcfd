@@ -217,7 +217,7 @@ async fn build_connection(
         }
         #[cfg(feature = "h2-edge")]
         Transport::H2 => {
-            let (connection, _) = tokio::time::timeout(
+            let connection = tokio::time::timeout(
                 connect_timeout,
                 H2EdgeConnection::connect(edge, ca_cert_pem),
             )

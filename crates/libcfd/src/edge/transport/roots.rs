@@ -11,27 +11,19 @@ const SYSTEM_CA_PATHS: &[&str] = &[
     "/etc/ssl/cert.pem",
 ];
 
-/// Returns PEM bundles for the system store, the bundled Cloudflare origin
-/// roots, and any user-supplied CA, in that order.
-pub(crate) fn root_pems(ca_cert_pem: Option<&[u8]>) -> Vec<Vec<u8>> {
-    let mut pems = Vec::new();
+/// Bundled Cloudflare origin root certificates.
+pub(crate) const CLOUDFLARE_ORIGIN_CA_PEM: &[u8] = include_bytes!("quic/cloudflare_origin_ca.pem");
+
+/// Loads the first readable system CA bundle, if one exists on disk.
+pub(crate) fn system_root_pem() -> Option<Vec<u8>> {
     #[cfg(not(target_os = "windows"))]
     {
-        let mut found_system = false;
         for path in SYSTEM_CA_PATHS {
             if let Ok(bytes) = std::fs::read(path) {
-                pems.push(bytes);
-                found_system = true;
-                break;
+                return Some(bytes);
             }
         }
-        if !found_system {
-            tracing::warn!("no system CA bundle found; using bundled roots only");
-        }
+        tracing::warn!("no system CA bundle found; using bundled roots only");
     }
-    pems.push(include_bytes!("quic/cloudflare_origin_ca.pem").to_vec());
-    if let Some(custom) = ca_cert_pem {
-        pems.push(custom.to_vec());
-    }
-    pems
+    None
 }

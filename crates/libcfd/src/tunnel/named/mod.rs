@@ -45,17 +45,12 @@ impl std::fmt::Debug for NamedTunnel {
 impl NamedTunnel {
     /// Loads tunnel credentials from a cloudflared credentials file.
     pub fn from_credentials_file(path: impl AsRef<Path>) -> Result<NamedTunnel> {
-        let bytes = std::fs::read(path.as_ref()).map_err(|e| {
-            Error::named_tunnel_credentials(format!("failed to read credentials file: {e}"))
+        let bytes = std::fs::read(path.as_ref()).map_err(|error| {
+            Error::named_tunnel_credentials(format!("failed to read credentials file: {error}"))
         })?;
         let tunnel: NamedTunnel = serde_json::from_slice(&bytes)
-            .map_err(|e| Error::named_tunnel_credentials(e.to_string()))?;
-        if tunnel.tunnel_identifier.is_empty() {
-            return Err(Error::named_tunnel_credentials(
-                "credentials file has no TunnelID",
-            ));
-        }
-        Ok(tunnel)
+            .map_err(|error| Error::named_tunnel_credentials(error.to_string()))?;
+        tunnel.validate()
     }
 
     /// Parses a Cloudflare dashboard connector token into tunnel
@@ -70,16 +65,18 @@ impl NamedTunnel {
     pub fn from_token(token: &str) -> Result<NamedTunnel> {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(token)
-            .map_err(|e| {
-                Error::named_tunnel_credentials(format!("token is not valid base64: {e}"))
+            .map_err(|error| {
+                Error::named_tunnel_credentials(format!("token is not valid base64: {error}"))
             })?;
-        let payload: TokenPayload = serde_json::from_slice(&raw).map_err(|e| {
-            Error::named_tunnel_credentials(format!("token payload is not valid JSON: {e}"))
+        let payload: TokenPayload = serde_json::from_slice(&raw).map_err(|error| {
+            Error::named_tunnel_credentials(format!("token payload is not valid JSON: {error}"))
         })?;
         let secret = base64::engine::general_purpose::STANDARD
             .decode(&payload.secret)
-            .map_err(|e| {
-                Error::named_tunnel_credentials(format!("token secret is not valid base64: {e}"))
+            .map_err(|error| {
+                Error::named_tunnel_credentials(format!(
+                    "token secret is not valid base64: {error}"
+                ))
             })?;
         let tunnel = NamedTunnel {
             account_tag: payload.account_tag,
@@ -87,13 +84,17 @@ impl NamedTunnel {
             tunnel_identifier: payload.tunnel_identifier,
             endpoint: payload.endpoint,
         };
-        if tunnel.account_tag.is_empty() || tunnel.tunnel_secret.is_empty() {
+        tunnel.validate()
+    }
+
+    fn validate(self) -> Result<NamedTunnel> {
+        if self.account_tag.is_empty() || self.tunnel_secret.is_empty() {
             return Err(Error::named_tunnel_credentials(
-                "token payload is missing the account tag or secret",
+                "tunnel credentials are missing the account tag or secret",
             ));
         }
-        parse_tunnel_identifier(&tunnel.tunnel_identifier)?;
-        Ok(tunnel)
+        parse_tunnel_identifier(&self.tunnel_identifier)?;
+        Ok(self)
     }
 
     /// The 16-byte tunnel id.

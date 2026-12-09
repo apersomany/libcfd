@@ -140,7 +140,7 @@ where
                                 method_id = call.get_method_id(),
                                 "edge called an unknown RPC method"
                             );
-                            crate::rpc::build_exception(question, "unimplemented")?
+                            crate::rpc::build_exception(question, "unimplemented")
                         }
                     };
                     Some(reply)

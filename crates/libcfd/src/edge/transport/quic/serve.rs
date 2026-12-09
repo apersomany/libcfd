@@ -131,13 +131,7 @@ async fn handle_quic_http(
     connect: ConnectRequest,
     stream: QuicStream,
 ) -> Result<()> {
-    let request = build_request(&connect)?;
-    let request = Request::new(
-        request.method,
-        request.uri,
-        request.headers,
-        Body::from_reader(stream.clone()),
-    );
+    let request = build_request(&connect, Body::from_reader(stream.clone()))?;
 
     let (responder, receiver) = HttpResponder::channel();
     origin.http.handle(request, responder);
@@ -182,7 +176,7 @@ async fn handle_quic_websocket(
     let Some(websocket) = &origin.websocket else {
         return write_stream_error(&stream, "no websocket origin handler").await;
     };
-    let request = build_request(&connect)?;
+    let request = build_request(&connect, Body::empty())?;
     let (responder, receiver) = WebSocketResponder::channel();
     websocket.connect(request, responder);
     let connection = match wait_outcome(receiver).await {
@@ -198,7 +192,8 @@ async fn handle_quic_websocket(
     };
     write_response_preamble(&mut response_stream, &connect_response).await?;
 
-    pump(connection.origin, stream.clone(), stream.clone()).await
+    pump(connection.origin, stream.clone(), stream.clone()).await;
+    Ok(())
 }
 
 async fn handle_quic_tcp(
@@ -220,7 +215,8 @@ async fn handle_quic_tcp(
     let mut response_stream = stream.clone();
     write_response_preamble(&mut response_stream, &ConnectResponse::default()).await?;
 
-    pump(origin_stream, stream.clone(), stream.clone()).await
+    pump(origin_stream, stream.clone(), stream.clone()).await;
+    Ok(())
 }
 
 /// Handles edge-initiated RPC streams: the edge bootstraps the connector's
@@ -257,32 +253,32 @@ async fn write_response_preamble(
     Ok(())
 }
 
-fn build_request(connect: &ConnectRequest) -> Result<Request> {
+fn build_request(connect: &ConnectRequest, body: Body) -> Result<Request> {
     let mut method = http::Method::GET;
     let mut headers = http::HeaderMap::new();
-    for (key, val) in &connect.metadata {
+    for (key, value) in &connect.metadata {
         if key == HTTP_METHOD_KEY {
-            method = http::Method::from_bytes(val.as_bytes()).unwrap_or(http::Method::GET);
+            method = http::Method::from_bytes(value.as_bytes()).unwrap_or(http::Method::GET);
         } else if key == HTTP_HOST_KEY
-            && let Ok(hv) = http::HeaderValue::from_str(val)
+            && let Ok(header_value) = http::HeaderValue::from_str(value)
         {
-            headers.insert(http::header::HOST, hv);
+            headers.insert(http::header::HOST, header_value);
         } else if let Some(name) = key.strip_prefix(HEADER_KEY_PREFIX)
-            && let (Ok(n), Ok(v)) = (
+            && let (Ok(header_name), Ok(header_value)) = (
                 http::HeaderName::from_bytes(name.as_bytes()),
-                http::HeaderValue::from_str(val),
+                http::HeaderValue::from_str(value),
             )
         {
-            headers.append(n, v);
+            headers.append(header_name, header_value);
         }
     }
-    let uri = http::Uri::try_from(connect.destination.as_str()).map_err(|e| {
+    let uri = http::Uri::try_from(connect.destination.as_str()).map_err(|error| {
         Error::quic(format!(
-            "invalid request destination {:?}: {e}",
+            "invalid request destination {:?}: {error}",
             connect.destination
         ))
     })?;
-    Ok(Request::new(method, uri, headers, Body::empty()))
+    Ok(Request::new(method, uri, headers, body))
 }
 
 fn encode_response_metadata(response: &Response) -> Vec<(String, String)> {
@@ -356,7 +352,7 @@ mod tests {
 
     #[test]
     fn classifies_http_request() {
-        let request = build_request(&http_request()).unwrap();
+        let request = build_request(&http_request(), Body::empty()).unwrap();
         assert_eq!(request.method, http::Method::POST);
         assert_eq!(request.uri, "http://example.com/path");
         assert_eq!(request.headers[http::header::HOST], "example.com");

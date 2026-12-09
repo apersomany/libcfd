@@ -18,7 +18,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use axum::body::{Body as AxumBody, BodyDataStream};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::Stream;
 use futures_util::io::AsyncRead;
 
@@ -92,19 +92,19 @@ async fn serve_router(mut router: axum::Router, request: Request) -> Result<Resp
     Ok(Response::new(parts.status, parts.headers, body))
 }
 
+const READ_CHUNK_CAPACITY: usize = 8192;
+
 /// Streams a libcfd [`Body`] as `Result<Bytes, _>` chunks for axum.
 struct BodyReadStream {
-    body: Option<Body>,
-    buffer: [u8; 8192],
-    length: usize,
+    body: Body,
+    buffer: BytesMut,
 }
 
 impl BodyReadStream {
     fn new(body: Body) -> Self {
         Self {
-            body: Some(body),
-            buffer: [0u8; 8192],
-            length: 0,
+            body,
+            buffer: BytesMut::new(),
         }
     }
 }
@@ -112,24 +112,20 @@ impl BodyReadStream {
 impl Stream for BodyReadStream {
     type Item = std::result::Result<Bytes, axum::Error>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.length == 0 {
-            let Self {
-                body,
-                buffer,
-                length,
-            } = self.as_mut().get_mut();
-            let body = body.as_mut().expect("polled after stream end");
-            match Pin::new(body).poll_read(cx, buffer) {
-                Poll::Ready(Ok(0)) => return Poll::Ready(None),
-                Poll::Ready(Ok(n)) => *length = n,
-                Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(axum::Error::new(e)))),
-                Poll::Pending => return Poll::Pending,
-            }
+    fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.buffer.is_empty() {
+            this.buffer.resize(READ_CHUNK_CAPACITY, 0);
         }
-        let chunk = Bytes::copy_from_slice(&self.buffer[..self.length]);
-        self.length = 0;
-        Poll::Ready(Some(Ok(chunk)))
+        match Pin::new(&mut this.body).poll_read(context, &mut this.buffer) {
+            Poll::Ready(Ok(0)) => Poll::Ready(None),
+            Poll::Ready(Ok(bytes_read)) => {
+                let chunk = this.buffer.split_to(bytes_read).freeze();
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Some(Err(axum::Error::new(error)))),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 

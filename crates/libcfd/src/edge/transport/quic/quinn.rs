@@ -20,15 +20,10 @@ use quinn::{Connection as QuinnConnection, Endpoint, IdleTimeout, TransportConfi
 use crate::edge::transport::tls;
 use crate::error::{Error, Result};
 
-use super::{EDGE_ALPN, EDGE_SNI};
-
-const MAXIMUM_DATAGRAM_SIZE: u16 = 1350;
-const MAXIMUM_IDLE_TIMEOUT_MS: u32 = 5_000;
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
-const STREAM_RECEIVE_WINDOW: u64 = 512 * 1024;
-const CONNECTION_RECEIVE_WINDOW: u64 = 2 * 1024 * 1024;
-// Tuned for high throughput with ultra-low memory (< 3MB)
-const MAXIMUM_INCOMING_STREAMS: u64 = 256;
+use super::{
+    CONNECTION_RECEIVE_WINDOW, EDGE_ALPN, EDGE_SNI, KEEPALIVE_INTERVAL, MAXIMUM_DATAGRAM_SIZE,
+    MAXIMUM_IDLE_TIMEOUT, MAXIMUM_INCOMING_STREAMS, STREAM_RECEIVE_WINDOW,
+};
 
 /// A QUIC connection to the edge.
 pub(crate) struct QuicConnection {
@@ -153,24 +148,24 @@ fn is_connection_close(error: &quinn::ConnectionError) -> bool {
 
 /// Transport parameters mirroring the quiche configuration cloudflared uses.
 fn transport_config() -> TransportConfig {
-    let mut config = TransportConfig::default();
-    config.max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(
-        MAXIMUM_IDLE_TIMEOUT_MS,
-    ))));
-    config.keep_alive_interval(Some(KEEPALIVE_INTERVAL));
-    config.initial_mtu(MAXIMUM_DATAGRAM_SIZE);
-    config
+    let mut configuration = TransportConfig::default();
+    configuration.max_idle_timeout(Some(
+        IdleTimeout::try_from(MAXIMUM_IDLE_TIMEOUT).expect("idle timeout fits"),
+    ));
+    configuration.keep_alive_interval(Some(KEEPALIVE_INTERVAL));
+    configuration.initial_mtu(MAXIMUM_DATAGRAM_SIZE);
+    configuration
         .receive_window(VarInt::from_u64(CONNECTION_RECEIVE_WINDOW).expect("receive window fits"));
-    config.stream_receive_window(
+    configuration.stream_receive_window(
         VarInt::from_u64(STREAM_RECEIVE_WINDOW).expect("stream window fits"),
     );
-    config.max_concurrent_bidi_streams(
+    configuration.max_concurrent_bidi_streams(
         VarInt::from_u64(MAXIMUM_INCOMING_STREAMS).expect("stream count fits"),
     );
-    config.max_concurrent_uni_streams(
+    configuration.max_concurrent_uni_streams(
         VarInt::from_u64(MAXIMUM_INCOMING_STREAMS).expect("stream count fits"),
     );
-    config
+    configuration
 }
 
 /// Builds a quinn client config trusting the system store plus the
