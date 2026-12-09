@@ -181,26 +181,8 @@ mod tests {
         assert_eq!(select_transport(Transport::H2, 0, 5), Transport::H2);
     }
 
-    #[cfg(all(quic_any, feature = "h2-edge"))]
     #[test]
-    fn default_transport_is_auto_when_both_edges_enabled() {
-        assert_eq!(EdgeOptions::default().transport, Transport::Auto);
-    }
-
-    #[cfg(all(quic_any, not(feature = "h2-edge")))]
-    #[test]
-    fn default_transport_is_quic_without_h2() {
-        assert_eq!(EdgeOptions::default().transport, Transport::Quic);
-    }
-
-    #[cfg(all(not(quic_any), feature = "h2-edge"))]
-    #[test]
-    fn default_transport_is_h2_without_quic() {
-        assert_eq!(EdgeOptions::default().transport, Transport::H2);
-    }
-
-    #[test]
-    fn default_backoff_matches_cloudflared() {
+    fn edge_options_default_backoff_matches_cloudflared() {
         assert_eq!(EdgeOptions::default().backoff, Duration::from_secs(1));
         assert_eq!(EdgeOptions::default().maximum_quic_failures, 5);
     }

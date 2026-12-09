@@ -4,10 +4,12 @@
 //! Every run holds the exclusive live-state lock, so concurrent test
 //! processes or threads never register the same tunnel twice. A failed run
 //! against a cached quick tunnel invalidates the cache and retries once
-//! with a freshly created tunnel. Shutdown waits bound the connector task,
-//! not completion of its spawned connection tasks or request draining.
+//! with a freshly created tunnel. Shutdown awaits the connector's unregister,
+//! drain, and connection/serving task cleanup within `SHUTDOWN_TIMEOUT`,
+//! though completion of every in-flight request is not guaranteed.
 
 use std::sync::Arc;
+#[cfg(feature = "named-tunnel")]
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -16,12 +18,16 @@ use libcfd::NamedTunnel;
 use libcfd::{EdgeConnector, EdgeOptions, Origin, RemoteConfiguration, Transport, Tunnel};
 use tokio::sync::oneshot;
 
-use super::origins::{PathEchoOrigin, WebSocketEchoOrigin};
+#[cfg(feature = "named-tunnel")]
+use super::CONFIGURATION_WAIT;
+use super::origins::PathEchoOrigin;
+#[cfg(quic_quinn)]
+use super::origins::WebSocketEchoOrigin;
 #[cfg(feature = "named-tunnel")]
 use super::state::StateLock;
 #[cfg(feature = "quick-tunnel")]
 use super::state::quick_tunnel;
-use super::{CONFIGURATION_WAIT, POLL_INTERVAL, POLL_TIMEOUT, SHUTDOWN_TIMEOUT};
+use super::{POLL_INTERVAL, POLL_TIMEOUT, SHUTDOWN_TIMEOUT};
 
 /// A running tunnel task plus its shutdown signal.
 pub struct TunnelRun {
@@ -57,18 +63,13 @@ pub fn start(
     }
 }
 
-/// What a live request observed on the public hostname.
 #[derive(Debug)]
-pub struct Observed {
-    /// The last HTTP status observed.
-    pub status: u16,
-    /// The last response body observed.
-    pub body: String,
+struct Observed {
+    status: u16,
+    body: String,
 }
 
-/// Polls the public hostname until it answers `expected` with status 200 or
-/// `POLL_TIMEOUT` elapses. Detects an early tunnel-run failure.
-pub async fn poll_public(
+async fn poll_public(
     run: &TunnelRun,
     hostname: &str,
     path: &str,
@@ -109,10 +110,9 @@ pub async fn poll_public(
     ))
 }
 
-/// Sends shutdown and waits for the connector task within `SHUTDOWN_TIMEOUT`,
-/// reporting its final error. Success does not prove nested tasks stopped
-/// or in-flight requests drained.
-pub async fn shutdown_bounded(mut run: TunnelRun) -> Result<(), String> {
+/// Sends shutdown and waits for the connector task (including its transport
+/// unregister, drain, and library-owned task cleanup) within `SHUTDOWN_TIMEOUT`.
+async fn shutdown_bounded(mut run: TunnelRun) -> Result<(), String> {
     let _ = run.shutdown.send(());
     match tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut run.task).await {
         Ok(Ok(Ok(()))) => Ok(()),
@@ -128,22 +128,25 @@ pub async fn shutdown_bounded(mut run: TunnelRun) -> Result<(), String> {
     }
 }
 
-/// The outcome of one live attempt, distinguishing stale cached state from
-/// a real failure.
-pub enum QuickAttempt<T = ()> {
-    /// The attempt succeeded.
+#[cfg(feature = "named-tunnel")]
+async fn shutdown_after_error(run: TunnelRun, original: String) -> String {
+    if let Err(shutdown_error) = shutdown_bounded(run).await {
+        tracing::warn!("shutdown also failed after test error: {shutdown_error}");
+    }
+    original
+}
+
+#[cfg(feature = "quick-tunnel")]
+enum QuickAttempt<T = ()> {
     Success(T),
-    /// A cached quick tunnel failed; its state was invalidated so a fresh
-    /// tunnel will be created on the next attempt.
     StaleRetry(String),
 }
 
-/// Runs `attempt`, retrying once with a freshly created tunnel when a
-/// cached quick tunnel fails. Quick tunnels are replaced at most once.
-pub async fn retry_on_stale_cached<T, F, Future>(mut attempt: F) -> Result<T, String>
+#[cfg(feature = "quick-tunnel")]
+async fn retry_on_stale_cached<T, F, ClientFuture>(mut attempt: F) -> Result<T, String>
 where
-    F: FnMut() -> Future,
-    Future: std::future::Future<Output = Result<QuickAttempt<T>, String>>,
+    F: FnMut() -> ClientFuture,
+    ClientFuture: std::future::Future<Output = Result<QuickAttempt<T>, String>>,
 {
     match attempt().await {
         Ok(QuickAttempt::Success(value)) => Ok(value),
@@ -160,7 +163,25 @@ where
     }
 }
 
-/// Runs one quick-tunnel HTTP live attempt and always shuts the run down.
+#[cfg(feature = "quick-tunnel")]
+fn finish_quick_attempt<T>(
+    result: Result<T, String>,
+    shutdown: Result<(), String>,
+    cached: bool,
+    hostname: &str,
+) -> Result<QuickAttempt<T>, String> {
+    match (result, shutdown) {
+        (Ok(value), Ok(())) => Ok(QuickAttempt::Success(value)),
+        (Err(error), Ok(())) if cached => {
+            tracing::warn!(%hostname, "cached quick tunnel failed: {error}; one fresh tunnel will be created");
+            super::state::invalidate_quick();
+            Ok(QuickAttempt::StaleRetry(error))
+        }
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+    }
+}
+
 #[cfg(feature = "quick-tunnel")]
 async fn attempt_quick_http(
     transport: Transport,
@@ -180,8 +201,8 @@ async fn attempt_quick_http(
     let polled = poll_public(&run, &hostname, path, &expected).await;
     let served = handler.served();
     let shutdown = shutdown_bounded(run).await;
-    match (polled, shutdown) {
-        (Ok(observed), Ok(())) => {
+    match finish_quick_attempt(polled, shutdown, session.cached, &hostname)? {
+        QuickAttempt::Success(observed) => {
             assert_eq!(
                 observed.body, expected,
                 "origin response should echo the request path"
@@ -190,20 +211,10 @@ async fn attempt_quick_http(
             tracing::info!(%hostname, status = observed.status, "quick tunnel served the origin response");
             Ok(QuickAttempt::Success(()))
         }
-        (Err(error), Ok(())) if session.cached => {
-            tracing::warn!(%hostname, "cached quick tunnel failed: {error}; one fresh tunnel will be created");
-            super::state::invalidate_quick();
-            Ok(QuickAttempt::StaleRetry(error))
-        }
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
+        QuickAttempt::StaleRetry(error) => Ok(QuickAttempt::StaleRetry(error)),
     }
 }
 
-/// Quick tunnel over the given transport with an HTTP origin: verifies the
-/// public HTTPS status, response body, request path, origin invocation, and
-/// bounded shutdown. Retries once with a fresh tunnel when the cached one
-/// proves stale.
 #[cfg(feature = "quick-tunnel")]
 pub async fn quick_http_live_test(
     transport: Transport,
@@ -213,9 +224,7 @@ pub async fn quick_http_live_test(
     retry_on_stale_cached(|| attempt_quick_http(transport, label, path)).await
 }
 
-/// Runs one quick-tunnel websocket live attempt and always shuts the run
-/// down.
-#[cfg(feature = "quick-tunnel")]
+#[cfg(all(feature = "quick-tunnel", quic_quinn))]
 async fn attempt_quick_websocket(
     transport: Transport,
     label: &'static str,
@@ -230,23 +239,14 @@ async fn attempt_quick_websocket(
     );
     let websocket_result = super::websocket::websocket_echo_round_trip(&hostname, "/ws").await;
     let shutdown = shutdown_bounded(run).await;
-    match (websocket_result, shutdown) {
-        (Ok(()), Ok(())) => {
-            tracing::info!(%hostname, "quick tunnel served a websocket echo");
-            Ok(QuickAttempt::Success(()))
-        }
-        (Err(error), Ok(())) if session.cached => {
-            tracing::warn!(%hostname, "cached quick tunnel websocket failed: {error}; one fresh tunnel will be created");
-            super::state::invalidate_quick();
-            Ok(QuickAttempt::StaleRetry(error))
-        }
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
+    let outcome = finish_quick_attempt(websocket_result, shutdown, session.cached, &hostname)?;
+    if matches!(outcome, QuickAttempt::Success(())) {
+        tracing::info!(%hostname, "quick tunnel served a websocket echo");
     }
+    Ok(outcome)
 }
 
-/// Quick tunnel over the given transport with a websocket origin.
-#[cfg(feature = "quick-tunnel")]
+#[cfg(all(feature = "quick-tunnel", quic_quinn))]
 pub async fn quick_websocket_live_test(
     transport: Transport,
     label: &'static str,
@@ -254,37 +254,31 @@ pub async fn quick_websocket_live_test(
     retry_on_stale_cached(|| attempt_quick_websocket(transport, label)).await
 }
 
-/// Collects the routed hostnames and services the edge pushes for a
-/// remotely-managed tunnel.
-pub struct RemoteHostnames {
+#[cfg(feature = "named-tunnel")]
+struct RemoteHostnames {
     names: Arc<Mutex<Vec<String>>>,
     services: Arc<Mutex<Vec<String>>>,
 }
 
+#[cfg(feature = "named-tunnel")]
 impl RemoteHostnames {
-    /// Creates an empty collector.
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             names: Arc::new(Mutex::new(Vec::new())),
             services: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    /// The hostnames collected so far.
-    pub fn names(&self) -> Vec<String> {
-        self.names.lock().expect("hostname collector lock").clone()
-    }
-
-    /// The services collected so far, parallel to [`Self::names`].
-    pub fn services(&self) -> Vec<String> {
+    #[cfg(quic_quinn)]
+    fn services(&self) -> Vec<String> {
         self.services
             .lock()
             .expect("service collector lock")
             .clone()
     }
 
-    /// The first hostname whose ingress service is a `tcp://` route.
-    pub fn tcp_route(&self) -> Option<(String, String)> {
+    #[cfg(quic_quinn)]
+    fn tcp_route(&self) -> Option<(String, String)> {
         let names = self.names.lock().expect("hostname collector lock");
         let services = self.services.lock().expect("service collector lock");
         names
@@ -294,8 +288,7 @@ impl RemoteHostnames {
             .map(|(name, service)| (name.clone(), service.clone()))
     }
 
-    /// The callback handed to `EdgeOptions::on_remote_configuration`.
-    pub fn callback(&self) -> Arc<dyn Fn(RemoteConfiguration) + Send + Sync> {
+    fn callback(&self) -> Arc<dyn Fn(RemoteConfiguration) + Send + Sync> {
         let names = self.names.clone();
         let services = self.services.clone();
         Arc::new(move |configuration: RemoteConfiguration| {
@@ -306,10 +299,7 @@ impl RemoteHostnames {
         })
     }
 
-    /// Waits for the edge to push at least one routed hostname. Fails with
-    /// a clear prerequisite message when the tunnel is not remotely managed
-    /// or has no ingress routes.
-    pub async fn first_hostname(&self, run: &TunnelRun) -> Result<String, String> {
+    async fn first_hostname(&self, run: &TunnelRun) -> Result<String, String> {
         let deadline = Instant::now() + CONFIGURATION_WAIT;
         loop {
             {
@@ -336,8 +326,6 @@ impl RemoteHostnames {
     }
 }
 
-/// Loads the named tunnel from the token, writes the normalized credentials,
-/// and returns the file-loader result.
 #[cfg(feature = "named-tunnel")]
 fn named_tunnel_loaded() -> Result<NamedTunnel, String> {
     let token_tunnel = super::state::named_tunnel_from_token();
@@ -352,11 +340,14 @@ fn named_tunnel_loaded() -> Result<NamedTunnel, String> {
     Ok(loaded)
 }
 
-/// Runs one named-tunnel HTTP live attempt over the given transport with a
-/// remotely-managed configuration.
 #[cfg(feature = "named-tunnel")]
-async fn attempt_named_http(transport: Transport, label: &'static str) -> Result<(), String> {
-    let _lock = named_session().await?;
+fn named_session() -> StateLock {
+    StateLock::acquire().expect("acquire live state lock")
+}
+
+#[cfg(feature = "named-tunnel")]
+pub async fn named_http_live_test(transport: Transport, label: &'static str) -> Result<(), String> {
+    let _lock = named_session();
     let hostnames = RemoteHostnames::new();
     let handler = PathEchoOrigin::new(label);
     let run = start(
@@ -367,10 +358,7 @@ async fn attempt_named_http(transport: Transport, label: &'static str) -> Result
     );
     let hostname = match hostnames.first_hostname(&run).await {
         Ok(hostname) => hostname,
-        Err(error) => {
-            shutdown_bounded(run).await?;
-            return Err(error);
-        }
+        Err(error) => return Err(shutdown_after_error(run, error).await),
     };
     let path = "/named";
     let expected = format!("{label}:{path}");
@@ -392,30 +380,12 @@ async fn attempt_named_http(transport: Transport, label: &'static str) -> Result
     }
 }
 
-/// Acquires the live lock for a named tunnel run.
-#[cfg(feature = "named-tunnel")]
-async fn named_session() -> Result<StateLock, String> {
-    let lock = StateLock::acquire().expect("acquire live state lock");
-    Ok(lock)
-}
-
-/// Named tunnel over the given transport: verifies the remote configuration
-/// callback supplies routed hostnames, a public request to the first
-/// hostname reaches the origin, and the run shuts down cleanly.
-#[cfg(feature = "named-tunnel")]
-pub async fn named_http_live_test(transport: Transport, label: &'static str) -> Result<(), String> {
-    attempt_named_http(transport, label).await
-}
-
-/// Named tunnel websocket round trip over the given transport. Fails with a
-/// clear prerequisite message when the routed hostname does not serve a
-/// websocket echo.
-#[cfg(feature = "named-tunnel")]
+#[cfg(all(feature = "named-tunnel", quic_quinn))]
 pub async fn named_websocket_live_test(
     transport: Transport,
     label: &'static str,
 ) -> Result<(), String> {
-    let _lock = named_session().await?;
+    let _lock = named_session();
     let hostnames = RemoteHostnames::new();
     let run = start(
         Tunnel::named(named_tunnel_loaded()?),
@@ -425,10 +395,7 @@ pub async fn named_websocket_live_test(
     );
     let hostname = match hostnames.first_hostname(&run).await {
         Ok(hostname) => hostname,
-        Err(error) => {
-            shutdown_bounded(run).await?;
-            return Err(error);
-        }
+        Err(error) => return Err(shutdown_after_error(run, error).await),
     };
     let websocket_result = super::websocket::websocket_echo_round_trip(&hostname, "/ws").await;
     let shutdown = shutdown_bounded(run).await;
@@ -445,16 +412,12 @@ pub async fn named_websocket_live_test(
     }
 }
 
-/// Named tunnel TCP route round trip over the given transport.
-///
 /// Cloudflare exposes a tunnel's `tcp://` ingress route as a websocket
 /// connection, so the run carries a websocket origin handler and the client
-/// speaks websocket frames that carry raw bytes. The route hostname is
-/// discovered from the remote configuration's `tcp://` service; a tunnel
-/// without one produces a clear prerequisite failure.
-#[cfg(feature = "named-tunnel")]
+/// speaks websocket frames that carry raw bytes.
+#[cfg(all(feature = "named-tunnel", quic_quinn))]
 pub async fn named_tcp_live_test(transport: Transport, label: &'static str) -> Result<(), String> {
-    let _lock = named_session().await?;
+    let _lock = named_session();
     let hostnames = RemoteHostnames::new();
     let run = start(
         Tunnel::named(named_tunnel_loaded()?),
@@ -463,8 +426,7 @@ pub async fn named_tcp_live_test(transport: Transport, label: &'static str) -> R
         Some(hostnames.callback()),
     );
     if let Err(error) = hostnames.first_hostname(&run).await {
-        shutdown_bounded(run).await?;
-        return Err(error);
+        return Err(shutdown_after_error(run, error).await);
     }
     let Some((hostname, service)) = hostnames.tcp_route() else {
         let error = format!(
@@ -472,8 +434,7 @@ pub async fn named_tcp_live_test(transport: Transport, label: &'static str) -> R
              configure a tcp route for this tunnel",
             hostnames.services()
         );
-        shutdown_bounded(run).await?;
-        return Err(error);
+        return Err(shutdown_after_error(run, error).await);
     };
     tracing::info!(%hostname, %service, "tcp route discovered from remote configuration");
     let tcp_result = super::websocket::websocket_echo_round_trip(&hostname, "/").await;

@@ -1,4 +1,4 @@
-#![cfg(any_tunnel)]
+#![cfg(edge_connection)]
 
 mod named;
 mod quick;

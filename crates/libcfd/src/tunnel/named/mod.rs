@@ -184,29 +184,48 @@ mod tests {
         assert!(NamedTunnel::from_token(&token).is_err());
     }
 
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn unique(prefix: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            Self(std::env::temp_dir().join(format!("libcfd-{prefix}-{pid}-{sequence}.json")))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     #[test]
     fn credentials_file_loader_rejects_missing_file() {
-        let path = std::env::temp_dir().join("libcfd-test-named-missing-credentials.json");
-        assert!(NamedTunnel::from_credentials_file(&path).is_err());
+        let file = TempFile::unique("named-missing-credentials");
+        assert!(NamedTunnel::from_credentials_file(file.path()).is_err());
     }
 
     #[test]
     fn credentials_file_loader_rejects_malformed_files() {
-        let path = std::env::temp_dir().join("libcfd-test-named-malformed-credentials.json");
+        let file = TempFile::unique("named-malformed-credentials");
         let cases: &[&[u8]] = &[
             b"not json",
-            // Invalid secret base64.
             br#"{"AccountTag":"a","TunnelSecret":"!!","TunnelID":"550e8400-e29b-41d4-a716-446655440000"}"#,
-            // Empty tunnel id.
             br#"{"AccountTag":"a","TunnelSecret":"dG9wLXNlY3JldA==","TunnelID":""}"#,
         ];
         for case in cases {
-            std::fs::write(&path, case).unwrap();
+            std::fs::write(file.path(), case).unwrap();
             assert!(
-                NamedTunnel::from_credentials_file(&path).is_err(),
+                NamedTunnel::from_credentials_file(file.path()).is_err(),
                 "case {case:?}"
             );
         }
-        std::fs::remove_file(&path).ok();
     }
 }

@@ -1,10 +1,7 @@
-//! Minimal websocket and raw TCP clients for the live tests.
+//! Minimal websocket client for the live tests.
 //!
-//! The websocket client performs the RFC 6455 handshake, sends one masked
-//! text frame, and expects the tunnel's echo origin to bounce the bytes
-//! back. Frames are opaque to the tunnel, so the echo arrives masked exactly
-//! as sent and is unmasked client-side. The TCP client sends a probe line
-//! over a plain socket and expects the echo origin to bounce it.
+//! Performs the RFC 6455 handshake, sends one masked text frame, and expects
+//! the tunnel's echo origin to bounce the raw frame bytes back.
 
 use std::time::Duration;
 
@@ -13,8 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Sends a masked text frame with `payload` and returns the first text
-/// frame's payload read back from the server.
+/// Sends a masked text frame and verifies that the echo origin bounces it back.
 pub async fn websocket_echo_round_trip(hostname: &str, path: &str) -> Result<(), String> {
     let mut stream = super::http::tls_connect(hostname, 443).await?;
 
@@ -85,9 +81,7 @@ pub async fn websocket_echo_round_trip(hostname: &str, path: &str) -> Result<(),
         .await
         .map_err(|error| format!("ws frame write: {error}"))?;
 
-    // The echo origin bounces the exact bytes it received: a masked frame.
-    // Collect the full frame (2-byte header + 4-byte mask + payload) and
-    // unmask the payload.
+    // Frames are opaque to the tunnel, so the echo arrives masked as sent.
     let mut response = Vec::new();
     let mut buffer = [0u8; 256];
     let full_length = 2 + 4 + payload.len();
@@ -117,37 +111,6 @@ pub async fn websocket_echo_round_trip(hostname: &str, path: &str) -> Result<(),
     if echoed != payload {
         return Err(format!(
             "ws echo: payload {echoed:?} does not match sent {payload:?}"
-        ));
-    }
-    Ok(())
-}
-
-/// Connects to `hostname:port` over a plain socket, sends a probe line, and
-/// expects the origin's TCP echo to bounce it back.
-pub async fn tcp_echo_round_trip(hostname: &str, port: u16) -> Result<(), String> {
-    let address = super::state::resolve_host(hostname)
-        .await?
-        .first()
-        .copied()
-        .ok_or_else(|| format!("no address for {hostname}"))?;
-    let mut stream = tokio::net::TcpStream::connect((address, port))
-        .await
-        .map_err(|error| format!("tcp connect {address}:{port}: {error}"))?;
-
-    let probe = b"hello-tcp";
-    stream
-        .write_all(probe)
-        .await
-        .map_err(|error| format!("tcp probe write: {error}"))?;
-    let mut echoed = [0u8; 32];
-    let bytes_read = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut echoed))
-        .await
-        .map_err(|_| "tcp echo timed out".to_string())?
-        .map_err(|error| format!("tcp echo read: {error}"))?;
-    if &echoed[..bytes_read] != probe {
-        return Err(format!(
-            "tcp echo: got {:?}, expected {probe:?}",
-            &echoed[..bytes_read]
         ));
     }
     Ok(())

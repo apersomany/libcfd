@@ -216,7 +216,7 @@ mod tests {
     use super::parse_http_response;
 
     #[test]
-    fn parses_http_response_with_content_length() {
+    fn http_response_parses_content_length_body() {
         let bytes =
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\nhello";
         let (status, body) = parse_http_response(bytes).unwrap();
@@ -225,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_http_response_without_content_length() {
+    fn http_response_parses_eof_delimited_body() {
         let bytes = b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\nboom";
         let (status, body) = parse_http_response(bytes).unwrap();
         assert_eq!(status, 500);
@@ -233,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_chunked_http_response_and_rejects_malformed_chunks() {
+    fn http_response_decodes_chunked_body_and_rejects_malformed_chunks() {
         let bytes = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n";
         let (status, body) = parse_http_response(bytes).unwrap();
         assert_eq!(status, 200);
@@ -264,26 +264,25 @@ mod tests {
     }
 
     #[test]
-    fn rejects_truncated_body_shorter_than_content_length() {
+    fn http_response_rejects_truncated_content_length_body() {
         let bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort";
         assert!(parse_http_response(bytes).is_err());
     }
 
     #[test]
-    fn rejects_truncated_http_response() {
-        // No header terminator at all.
+    fn http_response_rejects_missing_header_terminator() {
         assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nX: y").is_err());
         assert!(parse_http_response(b"").is_err());
     }
 
     #[test]
-    fn rejects_malformed_status_line() {
+    fn http_response_rejects_malformed_status_line() {
         assert!(parse_http_response(b"garbage\r\n\r\n").is_err());
         assert!(parse_http_response(b"HTTP/1.1 OK\r\n\r\n").is_err());
     }
 
     #[test]
-    fn rejects_non_utf8_headers() {
+    fn http_response_rejects_non_utf8_headers() {
         assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nX: \xff\xfe\r\n\r\n").is_err());
     }
 }

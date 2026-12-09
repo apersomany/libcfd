@@ -356,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_http_request() {
+    fn build_request_maps_connect_metadata() {
         let request = build_request(&http_request(), Body::empty()).unwrap();
         assert_eq!(request.method, http::Method::POST);
         assert_eq!(request.uri, "http://example.com/path");
@@ -365,18 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_tcp_request() {
-        let connect = ConnectRequest {
-            destination: "10.0.0.1:8080".into(),
-            connection_type: ConnectionType::Tcp,
-            metadata: vec![],
-        };
-        let request = Request::tcp(&connect.destination);
-        assert_eq!(request.uri.to_string(), "http://10.0.0.1:8080/");
-    }
-
-    #[test]
-    fn encodes_response_metadata() {
+    fn encode_response_metadata_serializes_status_and_headers() {
         let mut headers = http::HeaderMap::new();
         headers.insert(http::header::CONTENT_TYPE, "text/plain".parse().unwrap());
         let response = Response::new(http::StatusCode::OK, headers, Body::empty());

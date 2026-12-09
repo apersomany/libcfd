@@ -170,64 +170,49 @@ pub(crate) fn parse_response(body: &[u8]) -> Result<QuickTunnel> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn quick() -> QuickTunnel {
-        QuickTunnel {
-            tunnel_identifier: "6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f".into(),
-            name: String::new(),
-            hostname: "abc.trycloudflare.com".into(),
-            account_tag: "tag".into(),
-            tunnel_secret: b"secret".to_vec(),
-        }
-    }
+    use crate::tunnel::sample_quick_tunnel;
 
     #[test]
     fn quick_tunnel_url_prepends_scheme() {
-        let tunnel = quick();
+        let tunnel = sample_quick_tunnel();
         assert_eq!(tunnel.url(), "https://abc.trycloudflare.com");
     }
 
     #[test]
     fn quick_tunnel_url_keeps_scheme() {
-        let mut tunnel = quick();
+        let mut tunnel = sample_quick_tunnel();
         tunnel.hostname = "https://abc.trycloudflare.com".into();
         assert_eq!(tunnel.url(), "https://abc.trycloudflare.com");
     }
 
     #[test]
-    fn parses_api_response() {
+    fn quick_response_accepts_valid_payload() {
         let body = br#"{"success":true,"result":{"id":"6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f","name":"","hostname":"random.trycloudflare.com","account_tag":"abc123","secret":"c2VjcmV0"}}"#;
-        let data: QuickTunnelResponse = serde_json::from_slice(body).unwrap();
-        assert!(data.success);
-        let result = data.result.unwrap();
-        assert_eq!(result.hostname, "random.trycloudflare.com");
-        assert_eq!(result.account_tag, "abc123");
-        assert_eq!(result.secret, b"secret");
+        let tunnel = parse_response(body).unwrap();
+        assert_eq!(
+            tunnel.tunnel_identifier,
+            "6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f"
+        );
+        assert_eq!(tunnel.hostname, "random.trycloudflare.com");
+        assert_eq!(tunnel.account_tag, "abc123");
+        assert_eq!(tunnel.tunnel_secret, b"secret");
     }
 
     #[test]
-    fn parses_api_error() {
-        let body = br#"{"success":false,"errors":[{"code":10000,"message":"nope"}]}"#;
-        let data: QuickTunnelResponse = serde_json::from_slice(body).unwrap();
-        assert!(!data.success);
-        assert_eq!(data.errors[0].message, "nope");
-    }
-
-    #[test]
-    fn rejects_malformed_api_response() {
+    fn quick_response_rejects_malformed_json() {
         assert!(parse_response(b"not json").is_err());
         assert!(parse_response(b"").is_err());
         assert!(parse_response(b"{\"success\": true").is_err());
     }
 
     #[test]
-    fn rejects_api_response_missing_result() {
+    fn quick_response_rejects_missing_result() {
         assert!(parse_response(br#"{"success":true}"#).is_err());
         assert!(parse_response(br#"{"success":true,"result":null}"#).is_err());
     }
 
     #[test]
-    fn rejects_api_response_missing_id_or_hostname() {
+    fn quick_response_rejects_missing_id_or_hostname() {
         let body =
             br#"{"success":true,"result":{"name":"","account_tag":"a","secret":"c2VjcmV0"}}"#;
         let error = parse_response(body).unwrap_err();
@@ -235,14 +220,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_api_error_payload() {
+    fn quick_response_rejects_api_error_payload() {
         let body = br#"{"success":false,"errors":[{"code":10000,"message":"nope"}]}"#;
         let error = parse_response(body).unwrap_err();
         assert!(error.to_string().contains("10000: nope"), "{error}");
     }
 
     #[test]
-    fn rejects_quick_tunnel_with_invalid_secret_base64() {
+    fn quick_tunnel_rejects_invalid_secret_base64() {
         let body = br#"{"tunnel_id":"6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f","name":"","hostname":"x.trycloudflare.com","account_tag":"a","secret":"not!base64"}"#;
         assert!(serde_json::from_slice::<QuickTunnel>(body).is_err());
     }

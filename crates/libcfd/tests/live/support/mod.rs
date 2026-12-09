@@ -1,11 +1,4 @@
 //! Shared support for the libcfd `live` integration target.
-//!
-//! The live-edge modules (`tests/live/quick.rs`, `tests/live/named.rs`) reuse
-//! these helpers: the HTTPS client, the tunnel state managers, the origin
-//! handlers, and the run/poll/shutdown scaffolding. Nothing here is exposed
-//! by the `libcfd` crate itself.
-
-#![allow(dead_code)]
 
 /// Minimal HTTPS client used to verify public tunnel hostnames.
 pub mod http;
@@ -15,15 +8,13 @@ pub mod http;
 pub mod state;
 
 /// Origin handlers used by the live tests.
-#[cfg(edge_connection)]
 pub mod origins;
 
 /// Tunnel run scaffolding: start, poll, and shut down a live tunnel.
-#[cfg(edge_connection)]
 pub mod run;
 
 /// Minimal websocket client used to verify websocket routes.
-#[cfg(edge_connection)]
+#[cfg(quic_quinn)]
 pub mod websocket;
 
 /// Initializes a tracing subscriber once; safe to call from every test.
@@ -37,10 +28,11 @@ pub fn initialize_logging() {
 
 /// How long to keep polling a public hostname for the origin response.
 pub const POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
-/// How long to wait for a freshly created quick tunnel's hostname to
-/// resolve: DNS propagation behind the public hostname is not instant.
+/// How long to wait for a freshly created quick tunnel's hostname to resolve.
+#[cfg(feature = "quick-tunnel")]
 pub const DNS_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
 /// How long to wait for a named tunnel's remote configuration push.
+#[cfg(feature = "named-tunnel")]
 pub const CONFIGURATION_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long a tunnel run may take to shut down after the shutdown signal.
 pub const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);

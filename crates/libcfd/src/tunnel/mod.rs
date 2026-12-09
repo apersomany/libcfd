@@ -115,25 +115,25 @@ pub(crate) fn parse_tunnel_identifier(identifier: &str) -> Result<[u8; 16]> {
     Ok(*uuid.as_bytes())
 }
 
+#[cfg(all(test, feature = "quick-tunnel"))]
+pub(crate) fn sample_quick_tunnel() -> QuickTunnel {
+    QuickTunnel {
+        tunnel_identifier: "6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f".into(),
+        name: String::new(),
+        hostname: "abc.trycloudflare.com".into(),
+        account_tag: "tag".into(),
+        tunnel_secret: b"secret".to_vec(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[cfg(feature = "quick-tunnel")]
-    fn quick() -> QuickTunnel {
-        QuickTunnel {
-            tunnel_identifier: "6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f".into(),
-            name: String::new(),
-            hostname: "abc.trycloudflare.com".into(),
-            account_tag: "tag".into(),
-            tunnel_secret: b"secret".to_vec(),
-        }
-    }
-
-    #[cfg(feature = "quick-tunnel")]
     #[test]
     fn tunnel_quick_serializes_to_expected_shape() {
-        let tunnel = Tunnel::quick(quick());
+        let tunnel = Tunnel::quick(sample_quick_tunnel());
         let json = serde_json::to_value(&tunnel).unwrap();
         assert_eq!(
             json,
@@ -151,7 +151,7 @@ mod tests {
     #[cfg(feature = "quick-tunnel")]
     #[test]
     fn tunnel_identifier_bytes_parse() {
-        let tunnel = Tunnel::quick(quick());
+        let tunnel = Tunnel::quick(sample_quick_tunnel());
         assert_eq!(
             tunnel.tunnel_identifier_bytes().unwrap(),
             [
@@ -165,7 +165,7 @@ mod tests {
     fn tunnel_debug_redacts_registration_secrets() {
         #[cfg(feature = "quick-tunnel")]
         {
-            let quick = quick();
+            let quick = sample_quick_tunnel();
             let secret_bytes = format!("{:?}", quick.tunnel_secret);
             for debug in [format!("{quick:?}"), format!("{:?}", Tunnel::quick(quick))] {
                 assert!(debug.contains("abc.trycloudflare.com"));
@@ -194,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_tunnel_identifier_rejects_invalid_uuids() {
+    fn tunnel_identifier_parser_rejects_invalid_uuids() {
         assert!(parse_tunnel_identifier("").is_err());
         assert!(parse_tunnel_identifier("not-a-uuid").is_err());
         assert!(parse_tunnel_identifier("6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f").is_ok());

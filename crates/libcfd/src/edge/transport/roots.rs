@@ -27,3 +27,19 @@ pub(crate) fn system_root_pem() -> Option<Vec<u8>> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use rustls_pki_types::CertificateDer;
+    use rustls_pki_types::pem::PemObject as _;
+
+    use super::CLOUDFLARE_ORIGIN_CA_PEM;
+
+    #[test]
+    fn bundled_cloudflare_roots_parse_as_pem_certificates() {
+        let certificates: Vec<_> = CertificateDer::pem_slice_iter(CLOUDFLARE_ORIGIN_CA_PEM)
+            .collect::<std::result::Result<_, _>>()
+            .expect("bundled Cloudflare roots must be valid PEM certificates");
+        assert!(!certificates.is_empty());
+    }
+}

@@ -124,7 +124,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serializes_and_deserializes_headers() {
+    fn header_serialization_round_trips() {
         let headers = vec![
             ("Content-Type".to_string(), "text/plain".to_string()),
             ("X-Custom".to_string(), "a:b;c".to_string()),
@@ -135,15 +135,13 @@ mod tests {
     }
 
     #[test]
-    fn empty_serialization_is_empty() {
+    fn header_serialization_handles_empty_input() {
         assert_eq!(serialize_headers(&[]), "");
         assert!(deserialize_headers("").is_empty());
     }
 
     #[test]
-    fn deserialize_skips_malformed_pairs() {
-        // Invalid base64 on either side is skipped, as is a pair without a
-        // colon.
+    fn header_deserializer_skips_malformed_pairs() {
         assert_eq!(
             deserialize_headers("!!!:???"),
             Vec::<(String, String)>::new()

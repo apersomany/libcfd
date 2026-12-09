@@ -240,7 +240,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remaps_switching_protocols() {
+    fn h2_status_remapper_maps_switching_protocols_to_ok() {
         assert_eq!(
             remap_status(http::StatusCode::SWITCHING_PROTOCOLS),
             http::StatusCode::OK

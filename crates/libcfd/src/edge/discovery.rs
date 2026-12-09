@@ -16,6 +16,12 @@ const SRV_NAME: &str = "argotunnel.com";
 const FALLBACK_EDGE_PORT: u16 = 7844;
 const FALLBACK_EDGES: &[&str] = &["region1.v2.argotunnel.com", "region2.v2.argotunnel.com"];
 
+const DNS_FLAG_RECURSION_DESIRED: u16 = 0x0100;
+const DNS_FLAG_TRUNCATED: u16 = 0x0200;
+const DNS_RCODE_MASK: u16 = 0x000f;
+const DNS_TYPE_SRV: u16 = 33;
+const DNS_CLASS_IN: u16 = 1;
+
 /// One resolved edge address.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EdgeAddress {
@@ -212,14 +218,14 @@ async fn query_srv(
     let identifier: u16 = random16();
     let mut query = Vec::with_capacity(12 + question_name.len() + 4);
     query.extend_from_slice(&identifier.to_be_bytes());
-    query.extend_from_slice(&[0x01, 0x00]); // RD
-    query.extend_from_slice(&[0, 1]); // qdcount
-    query.extend_from_slice(&[0, 0]); // ancount
-    query.extend_from_slice(&[0, 0]); // nscount
-    query.extend_from_slice(&[0, 0]); // arcount
+    query.extend_from_slice(&DNS_FLAG_RECURSION_DESIRED.to_be_bytes());
+    query.extend_from_slice(&1u16.to_be_bytes());
+    query.extend_from_slice(&0u16.to_be_bytes());
+    query.extend_from_slice(&0u16.to_be_bytes());
+    query.extend_from_slice(&0u16.to_be_bytes());
     query.extend_from_slice(&question_name);
-    query.extend_from_slice(&[0, 33]); // SRV
-    query.extend_from_slice(&[0, 1]); // IN
+    query.extend_from_slice(&DNS_TYPE_SRV.to_be_bytes());
+    query.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
 
     let socket = tokio::net::UdpSocket::bind(unspecified_bind_address(resolver)).await?;
     socket.connect(resolver).await?;
@@ -257,13 +263,13 @@ fn parse_srv_response(bytes: &[u8], identifier: u16) -> io::Result<Vec<(String, 
         ));
     }
     let flags = u16::from_be_bytes([bytes[2], bytes[3]]);
-    let response_code = flags & 0x000f;
+    let response_code = flags & DNS_RCODE_MASK;
     if response_code != 0 {
         return Err(io::Error::other(format!(
             "dns server returned rcode {response_code}"
         )));
     }
-    if (flags & 0x0200) != 0 {
+    if (flags & DNS_FLAG_TRUNCATED) != 0 {
         tracing::debug!("dns srv response was truncated");
     }
 
@@ -307,10 +313,10 @@ fn parse_srv_response(bytes: &[u8], identifier: u16) -> io::Result<Vec<(String, 
         }
         let record_data = &bytes[position..position + record_data_length];
         position += record_data_length;
-        if record_class != 1 {
+        if record_class != DNS_CLASS_IN {
             continue;
         }
-        if record_type == 33 && record_data_length >= 6 {
+        if record_type == DNS_TYPE_SRV && record_data_length >= 6 {
             let port = u16::from_be_bytes([record_data[4], record_data[5]]);
             let mut target = String::new();
             // The target name starts at rdata offset 6; positions are message-absolute, so resolve relative to the message start.
@@ -418,8 +424,57 @@ fn random16() -> u16 {
 mod tests {
     use super::*;
 
+    const TEST_DNS_ID: u16 = 0x1234;
+    const STANDARD_RESPONSE_FLAGS: u16 = 0x8180;
+    const NXDOMAIN_RESPONSE_FLAGS: u16 = 0x8183;
+
+    fn dns_header(id: u16, flags: u16, questions: u16, answers: u16) -> Vec<u8> {
+        let mut header = Vec::with_capacity(12);
+        header.extend_from_slice(&id.to_be_bytes());
+        header.extend_from_slice(&flags.to_be_bytes());
+        header.extend_from_slice(&questions.to_be_bytes());
+        header.extend_from_slice(&answers.to_be_bytes());
+        header.extend_from_slice(&0u16.to_be_bytes());
+        header.extend_from_slice(&0u16.to_be_bytes());
+        header
+    }
+
+    fn build_srv_response_packet(
+        id: u16,
+        include_question: bool,
+        target: &str,
+        port: u16,
+    ) -> Vec<u8> {
+        let mut bytes = dns_header(id, STANDARD_RESPONSE_FLAGS, u16::from(include_question), 1);
+        if include_question {
+            encode_name(&mut bytes, SRV_SERVICE).unwrap();
+            encode_name(&mut bytes, SRV_PROTOCOL).unwrap();
+            encode_name(&mut bytes, SRV_NAME).unwrap();
+            bytes.push(0);
+            bytes.extend_from_slice(&DNS_TYPE_SRV.to_be_bytes());
+            bytes.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+            // Compression pointer to the question name at offset 12.
+            bytes.extend_from_slice(&[0xc0, 0x0c]);
+        } else {
+            bytes.push(0);
+        }
+
+        bytes.extend_from_slice(&DNS_TYPE_SRV.to_be_bytes());
+        bytes.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        bytes.extend_from_slice(&60u32.to_be_bytes());
+
+        let mut record_data = vec![0, 0, 0, 0];
+        record_data.extend_from_slice(&port.to_be_bytes());
+        encode_name(&mut record_data, target).unwrap();
+        record_data.push(0);
+
+        bytes.extend_from_slice(&(record_data.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&record_data);
+        bytes
+    }
+
     #[test]
-    fn encodes_srv_query_name() {
+    fn srv_query_name_encodes_length_prefixed_labels() {
         let mut output = Vec::new();
         encode_name(&mut output, "v2-origintunneld").unwrap();
         encode_name(&mut output, "tcp").unwrap();
@@ -436,98 +491,79 @@ mod tests {
     }
 
     #[test]
-    fn parses_srv_response() {
-        // A hand-built response: one SRV record for region1.v2.argotunnel.com on port 7844.
-        let mut bytes = vec![0x12, 0x34]; // id
-        bytes.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
-        // question: name + SRV + IN
-        bytes.extend_from_slice(&[16]);
-        bytes.extend_from_slice(b"v2-origintunneld");
-        bytes.extend_from_slice(&[3]);
-        bytes.extend_from_slice(b"tcp");
-        bytes.extend_from_slice(&[10]);
-        bytes.extend_from_slice(b"argotunnel");
-        bytes.extend_from_slice(&[3]);
-        bytes.extend_from_slice(b"com");
-        bytes.extend_from_slice(&[0, 0, 33, 0, 1]);
-        // answer: name pointer to question name (offset 12)
-        bytes.extend_from_slice(&[0xc0, 0x0c]);
-        bytes.extend_from_slice(&[0, 33, 0, 1]); // type SRV, class IN
-        bytes.extend_from_slice(&[0, 0, 0, 60]); // ttl
-        let mut record_data = vec![0, 0, 0, 0]; // priority, weight
-        record_data.extend_from_slice(&[0x1e, 0xa4]); // port 7844
-        // target: region1.v2.argotunnel.com
-        record_data.extend_from_slice(&[7]);
-        record_data.extend_from_slice(b"region1");
-        record_data.extend_from_slice(&[2, b'v', b'2']);
-        record_data.extend_from_slice(&[10]);
-        record_data.extend_from_slice(b"argotunnel");
-        record_data.extend_from_slice(&[3]);
-        record_data.extend_from_slice(b"com");
-        record_data.push(0);
-        bytes.extend_from_slice(&((record_data.len() as u16).to_be_bytes()));
-        bytes.extend_from_slice(&record_data);
-
-        let records = parse_srv_response(&bytes, 0x1234).unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].0, "region1.v2.argotunnel.com");
-        assert_eq!(records[0].1, 7844);
-    }
-
-    #[test]
-    fn rejects_truncated_dns_messages() {
-        // Shorter than the 12-byte header.
-        assert!(parse_srv_response(&[0x12], 0x1234).is_err());
-        // Header but no question section.
-        assert!(
-            parse_srv_response(&[0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0], 0x1234).is_err()
+    fn srv_response_parses_target_and_port() {
+        let packet =
+            build_srv_response_packet(TEST_DNS_ID, true, "region1.v2.argotunnel.com", 7844);
+        let records = parse_srv_response(&packet, TEST_DNS_ID).unwrap();
+        assert_eq!(
+            records,
+            vec![("region1.v2.argotunnel.com".to_string(), 7844)]
         );
     }
 
     #[test]
-    fn rejects_wrong_dns_identifier() {
-        let bytes = [0x00, 0x01, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
-        assert!(parse_srv_response(&bytes, 0x1234).is_err());
+    fn srv_response_parses_zero_question_packet() {
+        let packet = build_srv_response_packet(TEST_DNS_ID, false, "region1.com", 7844);
+        let records = parse_srv_response(&packet, TEST_DNS_ID).unwrap();
+        assert_eq!(records, vec![("region1.com".to_string(), 7844)]);
     }
 
     #[test]
-    fn rejects_bad_name_labels() {
-        // A label with the 0x40 extension bits set is malformed.
-        let bytes = [0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0x40, b'x'];
-        assert!(parse_srv_response(&bytes, 0x1234).is_err());
+    fn srv_response_rejects_truncated_messages() {
+        assert!(parse_srv_response(&[0x12], TEST_DNS_ID).is_err());
+        let header_only = dns_header(TEST_DNS_ID, STANDARD_RESPONSE_FLAGS, 1, 1);
+        assert!(parse_srv_response(&header_only, TEST_DNS_ID).is_err());
     }
 
     #[test]
-    fn rejects_overflowing_name_length() {
-        // A label length that runs past the end of the message.
-        let bytes = [0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0x20, b'x'];
-        assert!(parse_srv_response(&bytes, 0x1234).is_err());
+    fn srv_response_rejects_truncated_question_trailer() {
+        let mut bytes = dns_header(TEST_DNS_ID, STANDARD_RESPONSE_FLAGS, 1, 0);
+        bytes.extend_from_slice(&[0, 0, 33]);
+        let error = parse_srv_response(&bytes, TEST_DNS_ID).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
-    fn rejects_cyclic_dns_compression_pointers() {
-        // Construct a circular compression pointer pointing back to itself (offset 12 -> offset 12)
-        let bytes = [
-            0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0,
-            0x0c, // Pointer at 12 pointing to 12
-        ];
+    fn srv_response_rejects_mismatched_identifier() {
+        let bytes = dns_header(0x0001, STANDARD_RESPONSE_FLAGS, 1, 0);
+        assert!(parse_srv_response(&bytes, TEST_DNS_ID).is_err());
+    }
+
+    #[test]
+    fn srv_response_rejects_bad_name_labels() {
+        // 0x40 uses reserved DNS label extension bits.
+        let mut bytes = dns_header(TEST_DNS_ID, STANDARD_RESPONSE_FLAGS, 1, 0);
+        bytes.extend_from_slice(&[0x40, b'x']);
+        assert!(parse_srv_response(&bytes, TEST_DNS_ID).is_err());
+    }
+
+    #[test]
+    fn srv_response_rejects_overflowing_name_length() {
+        let mut bytes = dns_header(TEST_DNS_ID, STANDARD_RESPONSE_FLAGS, 1, 0);
+        bytes.extend_from_slice(&[0x20, b'x']);
+        assert!(parse_srv_response(&bytes, TEST_DNS_ID).is_err());
+    }
+
+    #[test]
+    fn dns_name_decoder_rejects_cyclic_compression_pointers() {
+        let mut bytes = dns_header(TEST_DNS_ID, STANDARD_RESPONSE_FLAGS, 1, 0);
+        // Self-referential pointer at offset 12 pointing back to offset 12.
+        bytes.extend_from_slice(&[0xc0, 0x0c]);
         let mut position = 12;
         let mut output = String::new();
-        let result = decode_name(&bytes, &mut position, &mut output);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("compression loop"));
+        let error = decode_name(&bytes, &mut position, &mut output).unwrap_err();
+        assert!(error.to_string().contains("compression loop"));
     }
 
     #[test]
-    fn rejects_dns_error_response_code() {
-        // rcode 3 (NXDOMAIN) in flags [0x81, 0x83]
-        let bytes = [0x12, 0x34, 0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0];
-        let error = parse_srv_response(&bytes, 0x1234).unwrap_err();
+    fn srv_response_rejects_error_response_code() {
+        let bytes = dns_header(TEST_DNS_ID, NXDOMAIN_RESPONSE_FLAGS, 1, 0);
+        let error = parse_srv_response(&bytes, TEST_DNS_ID).unwrap_err();
         assert!(error.to_string().contains("rcode 3"));
     }
 
     #[test]
-    fn parses_platform_dns_outputs() {
+    fn platform_dns_parsers_extract_resolver_addresses() {
         let resolv = "nameserver 10.0.0.1\nnameserver 2001:4860:4860::8888\n";
         assert_eq!(
             parse_resolv_conf(resolv),
@@ -554,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    fn binds_unspecified_address_matching_resolver_family() {
+    fn unspecified_bind_address_matches_resolver_family() {
         let ipv4_resolver: SocketAddr = "1.1.1.1:53".parse().unwrap();
         assert_eq!(
             unspecified_bind_address(ipv4_resolver),
@@ -566,36 +602,5 @@ mod tests {
             unspecified_bind_address(ipv6_resolver),
             "[::]:0".parse().unwrap()
         );
-    }
-
-    #[test]
-    fn parses_zero_question_srv_response() {
-        // Header with zero questions and one SRV answer.
-        let mut bytes = vec![0x12, 0x34]; // id
-        bytes.extend_from_slice(&[0x81, 0x80, 0, 0, 0, 1, 0, 0, 0, 0]);
-        // Answer owner name: root label (0).
-        bytes.push(0);
-        bytes.extend_from_slice(&[0, 33, 0, 1]); // type SRV, class IN
-        bytes.extend_from_slice(&[0, 0, 0, 60]); // ttl
-        let mut record_data = vec![0, 0, 0, 0]; // priority, weight
-        record_data.extend_from_slice(&7844u16.to_be_bytes());
-        record_data.extend_from_slice(&[7]);
-        record_data.extend_from_slice(b"region1");
-        record_data.extend_from_slice(&[3]);
-        record_data.extend_from_slice(b"com");
-        record_data.push(0);
-        bytes.extend_from_slice(&(record_data.len() as u16).to_be_bytes());
-        bytes.extend_from_slice(&record_data);
-
-        let records = parse_srv_response(&bytes, 0x1234).unwrap();
-        assert_eq!(records, vec![("region1.com".to_string(), 7844)]);
-    }
-
-    #[test]
-    fn rejects_truncated_question_trailer() {
-        // One question with a complete root name (0) followed by only 2 of the 4 trailer bytes.
-        let bytes = [0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 33];
-        let error = parse_srv_response(&bytes, 0x1234).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 }

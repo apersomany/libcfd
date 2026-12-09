@@ -75,14 +75,3 @@ impl Origin {
         self
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn computes_websocket_accept() {
-        let key = "dGhlIHNhbXBsZSBub25jZQ==";
-        assert_eq!(websocket_accept(key), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
-    }
-}

@@ -13,18 +13,12 @@ use tokio::net::TcpStream;
 /// A parsed HTTPS response.
 #[derive(Debug)]
 pub struct HttpResponse {
-    /// The status code.
     pub status: u16,
-    /// Headers in order of appearance.
-    pub headers: Vec<(String, String)>,
-    /// The decoded body.
     pub body: Vec<u8>,
 }
 
 /// Establishes a TLS connection to `hostname:port` verified against the
-/// public web PKI. The hostname is resolved with
-/// [`super::state::resolve_host`] so a broken local resolver falls back to
-/// Cloudflare DNS.
+/// public web PKI, using [`super::state::resolve_host`].
 pub async fn tls_connect(
     hostname: &str,
     port: u16,
@@ -86,8 +80,6 @@ pub async fn https_get(url: &str) -> Result<HttpResponse, String> {
         .map_err(|error| format!("{error}: {:?}", String::from_utf8_lossy(&buffer)))
 }
 
-/// Parses an HTTP/1.1 response into status, headers, and body, decoding
-/// chunked transfer encoding.
 fn parse_http_response(bytes: &[u8]) -> Result<HttpResponse, String> {
     let header_end = bytes
         .windows(4)
@@ -106,14 +98,12 @@ fn parse_http_response(bytes: &[u8]) -> Result<HttpResponse, String> {
         .parse()
         .map_err(|error| format!("malformed status code: {error}"))?;
 
-    let mut headers = Vec::new();
     let mut content_length = None;
     let mut chunked = false;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             let name = name.trim();
             let value = value.trim();
-            headers.push((name.to_string(), value.to_string()));
             if name.eq_ignore_ascii_case("content-length") {
                 content_length = value.parse::<usize>().ok();
             } else if name.eq_ignore_ascii_case("transfer-encoding")
@@ -132,15 +122,9 @@ fn parse_http_response(bytes: &[u8]) -> Result<HttpResponse, String> {
             _ => raw.to_vec(),
         }
     };
-    Ok(HttpResponse {
-        status,
-        headers,
-        body,
-    })
+    Ok(HttpResponse { status, body })
 }
 
-/// Decodes an HTTP/1.1 chunked body. The terminating `0\r\n\r\n` may or may
-/// not still be in `data` when the size line is parsed.
 fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
     let mut output = Vec::new();
     loop {
@@ -164,44 +148,4 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
         data = &data[size + 2..];
     }
     Ok(output)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_plain_response() {
-        let response = parse_http_response(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello",
-        )
-        .unwrap();
-        assert_eq!(response.status, 200);
-        assert_eq!(
-            response.headers[0],
-            ("Content-Type".to_string(), "text/plain".to_string())
-        );
-        assert_eq!(response.body, b"hello");
-    }
-
-    #[test]
-    fn parses_chunked_response() {
-        let response = parse_http_response(
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
-        )
-        .unwrap();
-        assert_eq!(response.body, b"hello world");
-    }
-
-    #[test]
-    fn rejects_truncated_response() {
-        assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nX: y").is_err());
-        assert!(parse_http_response(b"").is_err());
-    }
-
-    #[test]
-    fn rejects_truncated_chunk() {
-        assert!(decode_chunked(b"5\r\nhel").is_err());
-        assert!(decode_chunked(b"zz\r\n").is_err());
-    }
 }

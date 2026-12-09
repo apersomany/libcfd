@@ -1,12 +1,6 @@
-//! Shared test support for the rpc integration tests: a tokio-to-futures
-//! stream bridge, a stub capability hook, and a scripted mock edge that
-//! answers framed RPC messages and records what it saw.
+//! Shared test support for the RPC integration tests.
 
 #![allow(dead_code)]
-
-use core::marker::Unpin;
-use core::pin::Pin;
-use core::task::{Context, Poll};
 
 use capnp::traits::ImbueMut;
 use libcfd_rpc::{
@@ -14,53 +8,18 @@ use libcfd_rpc::{
     tunnel::{ClientInformation, ConnectionOptions},
     tunnelrpc_capnp,
 };
-use tokio::io::{AsyncRead as _, AsyncWrite as _};
+use tokio_util::compat::{Compat, TokioAsyncReadCompatExt as _};
 
-/// Bridges a tokio duplex stream to the futures-io traits the RPC crate
-/// uses.
-pub struct TokioBridge(pub tokio::io::DuplexStream);
-impl Unpin for TokioBridge {}
+pub type CompatDuplex = Compat<tokio::io::DuplexStream>;
 
-impl futures::io::AsyncRead for TokioBridge {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &mut [u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let mut read_buffer = tokio::io::ReadBuf::new(buffer);
-        match Pin::new(&mut self.0).poll_read(context, &mut read_buffer) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buffer.filled().len())),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => Poll::Pending,
-        }
-    }
+pub fn duplex_streams() -> (CompatDuplex, CompatDuplex) {
+    let (client_half, server_half) = tokio::io::duplex(65536);
+    (client_half.compat(), server_half.compat())
 }
 
-impl futures::io::AsyncWrite for TokioBridge {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(context, buffer)
-    }
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(context)
-    }
-    fn poll_close(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(context)
-    }
-}
-
-/// A minimal capability hook used to place a capability in a return message.
 #[derive(Clone)]
-pub struct StubHook;
+struct StubHook;
+
 impl capnp::private::capability::ClientHook for StubHook {
     fn add_ref(&self) -> Box<dyn capnp::private::capability::ClientHook> {
         Box::new(StubHook)
@@ -103,8 +62,7 @@ impl capnp::private::capability::ClientHook for StubHook {
     }
 }
 
-/// What the mock edge server observed on its stream.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Received {
     Bootstrap,
     Call { interface_id: u64, method_id: u16 },
@@ -112,8 +70,6 @@ pub enum Received {
     Release,
 }
 
-/// The decoded `registerConnection` parameters, so tests can verify the
-/// client encoded every credential and option.
 #[derive(Debug)]
 pub struct DecodedRegister {
     pub account_tag: String,
@@ -123,7 +79,71 @@ pub struct DecodedRegister {
     pub options: ConnectionOptions,
 }
 
-pub fn build_bootstrap_return(answer_id: u32) -> Vec<u8> {
+#[derive(Debug, Default)]
+pub struct MockObservation {
+    pub received: Vec<Received>,
+    pub register: Option<DecodedRegister>,
+}
+
+pub enum BootstrapReply {
+    Capability,
+    Exception(String),
+}
+
+pub enum CallReply {
+    Standard,
+    RegisterError {
+        cause: String,
+        retry_after: i64,
+        should_retry: bool,
+    },
+    Exception(String),
+    WrongAnswerId,
+    UnexpectedKind,
+    RawAndClose(Vec<u8>),
+    Close,
+}
+
+pub struct MockScript {
+    pub bootstrap: BootstrapReply,
+    pub call: CallReply,
+    pub stop_on_release: bool,
+}
+
+impl Default for MockScript {
+    fn default() -> Self {
+        Self {
+            bootstrap: BootstrapReply::Capability,
+            call: CallReply::Standard,
+            stop_on_release: false,
+        }
+    }
+}
+
+impl MockScript {
+    pub fn with_call(call: CallReply) -> Self {
+        Self {
+            call,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_bootstrap(bootstrap: BootstrapReply) -> Self {
+        Self {
+            bootstrap,
+            ..Self::default()
+        }
+    }
+
+    pub fn stop_on_release() -> Self {
+        Self {
+            stop_on_release: true,
+            ..Self::default()
+        }
+    }
+}
+
+fn build_bootstrap_return(answer_id: u32) -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
     let mut capability_table: capnp::private::layout::CapTable = Vec::new();
     let mut root = message.init_root::<rpc_capnp::message::Builder>();
@@ -142,7 +162,7 @@ pub fn build_bootstrap_return(answer_id: u32) -> Vec<u8> {
     capnp::serialize::write_message_to_words(&message)
 }
 
-pub fn build_register_return(answer_id: u32) -> Vec<u8> {
+fn build_register_return(answer_id: u32) -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
     let root = message.init_root::<rpc_capnp::message::Builder>();
     let mut return_message = root.init_return();
@@ -166,7 +186,7 @@ pub fn build_register_return(answer_id: u32) -> Vec<u8> {
     capnp::serialize::write_message_to_words(&message)
 }
 
-pub fn build_register_error_return(
+fn build_register_error_return(
     answer_id: u32,
     cause: &str,
     retry_after: i64,
@@ -192,7 +212,7 @@ pub fn build_register_error_return(
     capnp::serialize::write_message_to_words(&message)
 }
 
-pub fn build_empty_return(answer_id: u32) -> Vec<u8> {
+fn build_empty_return(answer_id: u32) -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
     let root = message.init_root::<rpc_capnp::message::Builder>();
     let mut return_message = root.init_return();
@@ -203,7 +223,7 @@ pub fn build_empty_return(answer_id: u32) -> Vec<u8> {
     capnp::serialize::write_message_to_words(&message)
 }
 
-pub fn build_exception_return(answer_id: u32, reason: &str) -> Vec<u8> {
+fn build_exception_return(answer_id: u32, reason: &str) -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
     let root = message.init_root::<rpc_capnp::message::Builder>();
     let mut return_message = root.init_return();
@@ -214,24 +234,13 @@ pub fn build_exception_return(answer_id: u32, reason: &str) -> Vec<u8> {
     capnp::serialize::write_message_to_words(&message)
 }
 
-/// A `finish` message where a return is expected: the wrong message kind.
-pub fn build_finish_message(question_id: u32) -> Vec<u8> {
+fn build_finish_message(question_id: u32) -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
     let root = message.init_root::<rpc_capnp::message::Builder>();
     let mut finish = root.init_finish();
     finish.set_question_id(question_id);
     finish.set_release_result_caps(false);
     capnp::serialize::write_message_to_words(&message)
-}
-
-async fn read_message_or_eof<S: libcfd_rpc::AsyncStream + Unpin>(
-    stream: &mut S,
-) -> Option<capnp::message::Reader<capnp::serialize::OwnedSegments>> {
-    match libcfd_rpc::io::read_message(stream).await {
-        Ok(reader) => Some(reader),
-        Err(libcfd_rpc::RpcError::Eof) => None,
-        Err(error) => panic!("mock server read error: {error}"),
-    }
 }
 
 fn decode_register_parameters(payload: rpc_capnp::payload::Reader<'_>) -> Option<DecodedRegister> {
@@ -273,385 +282,103 @@ fn decode_register_parameters(payload: rpc_capnp::payload::Reader<'_>) -> Option
     })
 }
 
-/// Answers `bootstrap` with a capability, methods 0/1/2 with results, and
-/// records everything it saw. Decodes method 0 parameters for later
-/// assertions.
 pub async fn serve_mock<S: libcfd_rpc::AsyncStream + Unpin>(
     mut stream: S,
-) -> (Vec<Received>, Option<DecodedRegister>) {
-    let mut received = Vec::new();
-    let mut register = None;
+    script: MockScript,
+) -> MockObservation {
+    let mut observation = MockObservation::default();
     loop {
-        let reader = match read_message_or_eof(&mut stream).await {
-            Some(reader) => reader,
-            None => break,
+        let reader = match libcfd_rpc::io::read_message(&mut stream).await {
+            Ok(reader) => reader,
+            Err(libcfd_rpc::RpcError::Eof) => break,
+            Err(error) => panic!("mock server read error: {error}"),
         };
-        let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
-        match root.reborrow().which().unwrap() {
-            rpc_capnp::message::Bootstrap(bootstrap) => {
-                let question_id = bootstrap.unwrap().get_question_id();
-                received.push(Received::Bootstrap);
-                let reply = build_bootstrap_return(question_id);
-                libcfd_rpc::io::write_raw(&mut stream, &reply)
-                    .await
-                    .unwrap();
-            }
-            rpc_capnp::message::Call(call) => {
-                let call = call.unwrap();
-                let question_id = call.get_question_id();
-                let interface_id = call.get_interface_id();
-                let method = call.get_method_id();
-                received.push(Received::Call {
-                    interface_id,
-                    method_id: method,
-                });
-                let reply = match method {
-                    0 => {
-                        let payload = call.reborrow().get_params().unwrap();
-                        register = decode_register_parameters(payload);
-                        build_register_return(question_id)
+
+        let (reply, should_close) = {
+            let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
+            match root.reborrow().which().unwrap() {
+                rpc_capnp::message::Bootstrap(bootstrap) => {
+                    let question_id = bootstrap.unwrap().get_question_id();
+                    observation.received.push(Received::Bootstrap);
+                    let reply = match &script.bootstrap {
+                        BootstrapReply::Capability => build_bootstrap_return(question_id),
+                        BootstrapReply::Exception(reason) => {
+                            build_exception_return(question_id, reason)
+                        }
+                    };
+                    (Some(reply), false)
+                }
+                rpc_capnp::message::Call(call) => {
+                    let call = call.unwrap();
+                    let question_id = call.get_question_id();
+                    let interface_id = call.get_interface_id();
+                    let method_id = call.get_method_id();
+                    observation.received.push(Received::Call {
+                        interface_id,
+                        method_id,
+                    });
+                    match &script.call {
+                        CallReply::Standard => {
+                            let reply = match method_id {
+                                0 => {
+                                    let payload = call.reborrow().get_params().unwrap();
+                                    observation.register = decode_register_parameters(payload);
+                                    build_register_return(question_id)
+                                }
+                                1 | 2 => build_empty_return(question_id),
+                                method => panic!("mock server: unexpected method {method}"),
+                            };
+                            (Some(reply), false)
+                        }
+                        CallReply::RegisterError {
+                            cause,
+                            retry_after,
+                            should_retry,
+                        } => (
+                            Some(build_register_error_return(
+                                question_id,
+                                cause,
+                                *retry_after,
+                                *should_retry,
+                            )),
+                            false,
+                        ),
+                        CallReply::Exception(reason) => {
+                            (Some(build_exception_return(question_id, reason)), false)
+                        }
+                        CallReply::WrongAnswerId => (
+                            Some(build_register_return(question_id.wrapping_add(1))),
+                            false,
+                        ),
+                        CallReply::UnexpectedKind => {
+                            (Some(build_finish_message(question_id)), false)
+                        }
+                        CallReply::RawAndClose(bytes) => (Some(bytes.clone()), true),
+                        CallReply::Close => (None, true),
                     }
-                    1 | 2 => build_empty_return(question_id),
-                    method => panic!("mock server: unexpected method {method}"),
-                };
-                libcfd_rpc::io::write_raw(&mut stream, &reply)
-                    .await
-                    .unwrap();
+                }
+                rpc_capnp::message::Finish(finish) => {
+                    observation.received.push(Received::Finish {
+                        question_id: finish.unwrap().get_question_id(),
+                    });
+                    (None, false)
+                }
+                rpc_capnp::message::Release(_) => {
+                    observation.received.push(Received::Release);
+                    (None, script.stop_on_release)
+                }
+                _ => panic!("mock server: unexpected message"),
             }
-            rpc_capnp::message::Finish(finish) => {
-                let finish = finish.unwrap();
-                received.push(Received::Finish {
-                    question_id: finish.get_question_id(),
-                });
-            }
-            rpc_capnp::message::Release(_) => {
-                received.push(Received::Release);
-            }
-            _ => panic!("mock server: unexpected message"),
-        }
-    }
-    (received, register)
-}
-
-/// Like [`serve_mock`] but stops after the release message so tests of the
-/// close path can observe it.
-pub async fn serve_mock_with_release<S: libcfd_rpc::AsyncStream + Unpin>(
-    mut stream: S,
-) -> Vec<Received> {
-    let mut received = Vec::new();
-    loop {
-        let reader = match read_message_or_eof(&mut stream).await {
-            Some(reader) => reader,
-            None => break,
         };
-        let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
-        match root.reborrow().which().unwrap() {
-            rpc_capnp::message::Bootstrap(bootstrap) => {
-                let question_id = bootstrap.unwrap().get_question_id();
-                received.push(Received::Bootstrap);
-                let reply = build_bootstrap_return(question_id);
-                libcfd_rpc::io::write_raw(&mut stream, &reply)
-                    .await
-                    .unwrap();
-            }
-            rpc_capnp::message::Call(call) => {
-                let call = call.unwrap();
-                received.push(Received::Call {
-                    interface_id: call.get_interface_id(),
-                    method_id: call.get_method_id(),
-                });
-                let reply = build_empty_return(call.get_question_id());
-                libcfd_rpc::io::write_raw(&mut stream, &reply)
-                    .await
-                    .unwrap();
-            }
-            rpc_capnp::message::Finish(_) => {}
-            rpc_capnp::message::Release(_) => {
-                received.push(Received::Release);
-                break;
-            }
-            _ => panic!("mock server: unexpected message"),
-        }
-    }
-    received
-}
 
-/// Answers bootstrap and then every call with the given registration error.
-pub async fn serve_mock_register_error<S: libcfd_rpc::AsyncStream + Unpin>(
-    mut stream: S,
-    cause: &str,
-    retry_after: i64,
-    should_retry: bool,
-) -> Vec<Received> {
-    let mut received = Vec::new();
-    loop {
-        let reader = match read_message_or_eof(&mut stream).await {
-            Some(reader) => reader,
-            None => break,
-        };
-        let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
-        match root.reborrow().which().unwrap() {
-            rpc_capnp::message::Bootstrap(bootstrap) => {
-                let question_id = bootstrap.unwrap().get_question_id();
-                received.push(Received::Bootstrap);
-                let reply = build_bootstrap_return(question_id);
-                libcfd_rpc::io::write_raw(&mut stream, &reply)
-                    .await
-                    .unwrap();
-            }
-            rpc_capnp::message::Call(call) => {
-                let call = call.unwrap();
-                let question_id = call.get_question_id();
-                received.push(Received::Call {
-                    interface_id: call.get_interface_id(),
-                    method_id: call.get_method_id(),
-                });
-                let reply =
-                    build_register_error_return(question_id, cause, retry_after, should_retry);
-                libcfd_rpc::io::write_raw(&mut stream, &reply)
-                    .await
-                    .unwrap();
-            }
-            rpc_capnp::message::Finish(_) => {}
-            _ => panic!("mock server: unexpected message"),
-        }
-    }
-    received
-}
-
-/// Answers bootstrap with a capability and every call with an RPC-level
-/// exception return.
-pub async fn serve_mock_exception<S: libcfd_rpc::AsyncStream + Unpin>(
-    mut stream: S,
-    reason: &str,
-) -> Vec<Received> {
-    let mut received = Vec::new();
-    loop {
-        let reader = match read_message_or_eof(&mut stream).await {
-            Some(reader) => reader,
-            None => break,
-        };
-        let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
-        match root.reborrow().which().unwrap() {
-            rpc_capnp::message::Bootstrap(bootstrap) => {
-                let question_id = bootstrap.unwrap().get_question_id();
-                received.push(Received::Bootstrap);
-                let reply = build_bootstrap_return(question_id);
-                libcfd_rpc::io::write_raw(&mut stream, &reply)
-                    .await
-                    .unwrap();
-            }
-            rpc_capnp::message::Call(call) => {
-                let call = call.unwrap();
-                received.push(Received::Call {
-                    interface_id: call.get_interface_id(),
-                    method_id: call.get_method_id(),
-                });
-                let reply = build_exception_return(call.get_question_id(), reason);
-                libcfd_rpc::io::write_raw(&mut stream, &reply)
-                    .await
-                    .unwrap();
-            }
-            rpc_capnp::message::Finish(_) => {}
-            _ => panic!("mock server: unexpected message"),
-        }
-    }
-    received
-}
-
-/// Answers bootstrap with an RPC-level exception return instead of a
-/// capability.
-pub async fn serve_mock_bootstrap_exception<S: libcfd_rpc::AsyncStream + Unpin>(
-    mut stream: S,
-    reason: &str,
-) -> Vec<Received> {
-    let mut received = Vec::new();
-    loop {
-        let reader = match read_message_or_eof(&mut stream).await {
-            Some(reader) => reader,
-            None => break,
-        };
-        let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
-        match root.reborrow().which().unwrap() {
-            rpc_capnp::message::Bootstrap(bootstrap) => {
-                let question_id = bootstrap.unwrap().get_question_id();
-                received.push(Received::Bootstrap);
-                let reply = build_exception_return(question_id, reason);
-                libcfd_rpc::io::write_raw(&mut stream, &reply)
-                    .await
-                    .unwrap();
-            }
-            rpc_capnp::message::Finish(_) => {}
-            _ => panic!("mock server: unexpected message"),
-        }
-    }
-    received
-}
-
-/// Answers bootstrap with a capability but replies to calls with the wrong
-/// answer id, which the client must reject.
-pub async fn serve_mock_wrong_answer<S: libcfd_rpc::AsyncStream + Unpin>(
-    mut stream: S,
-) -> Vec<Received> {
-    let mut received = Vec::new();
-    loop {
-        let reader = match read_message_or_eof(&mut stream).await {
-            Some(reader) => reader,
-            None => break,
-        };
-        let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
-        match root.reborrow().which().unwrap() {
-            rpc_capnp::message::Bootstrap(bootstrap) => {
-                let question_id = bootstrap.unwrap().get_question_id();
-                received.push(Received::Bootstrap);
-                let reply = build_bootstrap_return(question_id);
-                libcfd_rpc::io::write_raw(&mut stream, &reply)
-                    .await
-                    .unwrap();
-            }
-            rpc_capnp::message::Call(call) => {
-                let call = call.unwrap();
-                let question_id = call.get_question_id();
-                received.push(Received::Call {
-                    interface_id: call.get_interface_id(),
-                    method_id: call.get_method_id(),
-                });
-                let reply = build_register_return(question_id.wrapping_add(1));
-                libcfd_rpc::io::write_raw(&mut stream, &reply)
-                    .await
-                    .unwrap();
-            }
-            rpc_capnp::message::Finish(_) => {}
-            _ => panic!("mock server: unexpected message"),
-        }
-    }
-    received
-}
-
-/// Answers bootstrap with a capability but replies to calls with a `finish`
-/// message instead of a return: the wrong message kind.
-pub async fn serve_mock_unexpected_kind<S: libcfd_rpc::AsyncStream + Unpin>(
-    mut stream: S,
-) -> Vec<Received> {
-    let mut received = Vec::new();
-    loop {
-        let reader = match read_message_or_eof(&mut stream).await {
-            Some(reader) => reader,
-            None => break,
-        };
-        let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
-        match root.reborrow().which().unwrap() {
-            rpc_capnp::message::Bootstrap(bootstrap) => {
-                let question_id = bootstrap.unwrap().get_question_id();
-                received.push(Received::Bootstrap);
-                let reply = build_bootstrap_return(question_id);
-                libcfd_rpc::io::write_raw(&mut stream, &reply)
-                    .await
-                    .unwrap();
-            }
-            rpc_capnp::message::Call(call) => {
-                let call = call.unwrap();
-                received.push(Received::Call {
-                    interface_id: call.get_interface_id(),
-                    method_id: call.get_method_id(),
-                });
-                let reply = build_finish_message(call.get_question_id());
-                libcfd_rpc::io::write_raw(&mut stream, &reply)
-                    .await
-                    .unwrap();
-            }
-            rpc_capnp::message::Finish(_) => {}
-            _ => panic!("mock server: unexpected message"),
-        }
-    }
-    received
-}
-
-/// Answers bootstrap with a capability, then feeds the client garbage
-/// bytes where a return is expected.
-pub async fn serve_mock_garbage<S: libcfd_rpc::AsyncStream + Unpin>(
-    mut stream: S,
-    garbage: &[u8],
-) -> Vec<Received> {
-    let mut received = Vec::new();
-    loop {
-        let reader = match read_message_or_eof(&mut stream).await {
-            Some(reader) => reader,
-            None => break,
-        };
-        let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
-        match root.reborrow().which().unwrap() {
-            rpc_capnp::message::Bootstrap(bootstrap) => {
-                let question_id = bootstrap.unwrap().get_question_id();
-                received.push(Received::Bootstrap);
-                let reply = build_bootstrap_return(question_id);
-                libcfd_rpc::io::write_raw(&mut stream, &reply)
-                    .await
-                    .unwrap();
-            }
-            rpc_capnp::message::Call(call) => {
-                let call = call.unwrap();
-                received.push(Received::Call {
-                    interface_id: call.get_interface_id(),
-                    method_id: call.get_method_id(),
-                });
-                libcfd_rpc::io::write_raw(&mut stream, garbage)
-                    .await
-                    .unwrap();
-                break;
-            }
-            rpc_capnp::message::Finish(_) => {}
-            _ => panic!("mock server: unexpected message"),
-        }
-    }
-    received
-}
-
-/// Answers bootstrap with a capability, reads the following call (so the
-/// client's write completes), then drops the stream: the client must
-/// observe EOF instead of a return.
-pub async fn serve_mock_close_after_bootstrap<S: libcfd_rpc::AsyncStream + Unpin>(
-    mut stream: S,
-) -> Vec<Received> {
-    let mut received = Vec::new();
-    let reader = read_message_or_eof(&mut stream).await.expect("bootstrap");
-    let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
-    match root.reborrow().which().unwrap() {
-        rpc_capnp::message::Bootstrap(bootstrap) => {
-            let question_id = bootstrap.unwrap().get_question_id();
-            received.push(Received::Bootstrap);
-            let reply = build_bootstrap_return(question_id);
-            libcfd_rpc::io::write_raw(&mut stream, &reply)
+        if let Some(bytes) = reply {
+            libcfd_rpc::io::write_raw(&mut stream, &bytes)
                 .await
                 .unwrap();
         }
-        _ => panic!("mock server: expected bootstrap"),
-    }
-    // Consume the client's finish and call so its writes complete before
-    // the stream is dropped.
-    loop {
-        let reader = read_message_or_eof(&mut stream).await.expect("call");
-        let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
-        match root.reborrow().which().unwrap() {
-            rpc_capnp::message::Finish(_) => {}
-            rpc_capnp::message::Call(call) => {
-                let call = call.unwrap();
-                received.push(Received::Call {
-                    interface_id: call.get_interface_id(),
-                    method_id: call.get_method_id(),
-                });
-                break;
-            }
-            _ => panic!("mock server: expected call"),
+        if should_close {
+            break;
         }
     }
-    // Dropping the stream closes this half of the duplex.
-    received
-}
-
-/// Convenience for tests that drive `RpcClient`/`TunnelClient` against the
-/// mock server: builds both halves of a duplex.
-pub fn client_stream() -> (TokioBridge, TokioBridge) {
-    let (client_half, server_half) = tokio::io::duplex(65536);
-    (TokioBridge(client_half), TokioBridge(server_half))
+    observation
 }

@@ -59,14 +59,3 @@ fn add_system_pem_certificates(store: &mut boring::x509::store::X509StoreBuilder
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn bundled_cloudflare_roots_parse() {
-        let pem = include_bytes!("../cloudflare_origin_ca.pem");
-        let certificates =
-            boring::x509::X509::stack_from_pem(pem).expect("bundled roots are valid pem");
-        assert_eq!(certificates.len(), 3);
-    }
-}

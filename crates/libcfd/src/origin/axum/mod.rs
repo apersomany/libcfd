@@ -240,7 +240,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_route_returns_404() {
+    async fn axum_router_returns_404_for_unknown_route() {
         use axum::Router;
         use axum::routing::get;
 

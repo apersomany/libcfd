@@ -148,3 +148,14 @@ impl std::fmt::Debug for Body {
             .finish()
     }
 }
+
+#[cfg(all(test, edge_connection))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcp_request_sets_destination_uri() {
+        let request = Request::tcp("10.0.0.1:8080");
+        assert_eq!(request.uri.to_string(), "http://10.0.0.1:8080/");
+    }
+}

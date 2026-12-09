@@ -246,12 +246,12 @@ mod tests {
     }
 
     #[test]
-    fn classifies_http() {
+    fn h2_classifier_detects_http() {
         assert_eq!(classify(&headers()), StreamType::Http);
     }
 
     #[test]
-    fn classifies_control_stream() {
+    fn h2_classifier_detects_control_stream() {
         let mut headers = headers();
         headers.insert(
             INTERNAL_UPGRADE_HEADER,
@@ -261,21 +261,21 @@ mod tests {
     }
 
     #[test]
-    fn classifies_websocket() {
+    fn h2_classifier_detects_websocket() {
         let mut headers = headers();
         headers.insert(INTERNAL_UPGRADE_HEADER, WEBSOCKET_UPGRADE.parse().unwrap());
         assert_eq!(classify(&headers), StreamType::Websocket);
     }
 
     #[test]
-    fn classifies_tcp() {
+    fn h2_classifier_detects_tcp() {
         let mut headers = headers();
         headers.insert(INTERNAL_TCP_SOURCE_HEADER, "127.0.0.1".parse().unwrap());
         assert_eq!(classify(&headers), StreamType::Tcp);
     }
 
     #[test]
-    fn classifies_configuration() {
+    fn h2_classifier_detects_configuration() {
         let mut headers = headers();
         headers.insert(
             INTERNAL_UPGRADE_HEADER,
