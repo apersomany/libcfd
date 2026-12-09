@@ -416,3 +416,82 @@ fn tunnel_auth_debug_omits_secret() {
     assert!(!debug.contains(&format!("{:?}", credentials.tunnel_secret)));
     assert!(!debug.contains("AQIDBAUGBwgJCgsMDQ4PEA=="));
 }
+
+#[test]
+fn serve_cloudflared_dispatches_unregister_udp_session() {
+    use std::sync::Mutex;
+
+    use libcfd_rpc::cloudflared::{
+        CloudflaredHandler, SESSION_MANAGER_INTERFACE_ID, UpdateConfigurationResponse,
+        serve_cloudflared,
+    };
+    use libcfd_rpc::tunnelrpc_capnp;
+
+    struct RecordingHandler {
+        unregistered: Mutex<Vec<([u8; 16], String)>>,
+    }
+
+    impl CloudflaredHandler for RecordingHandler {
+        fn update_configuration(
+            &self,
+            version: i32,
+            _configuration: &[u8],
+        ) -> UpdateConfigurationResponse {
+            UpdateConfigurationResponse {
+                latest_applied_version: version,
+                error: String::new(),
+            }
+        }
+
+        fn unregister_udp_session(&self, session_identifier: &[u8; 16], message: &str) {
+            self.unregistered
+                .lock()
+                .unwrap()
+                .push((*session_identifier, message.to_string()));
+        }
+    }
+
+    futures::executor::block_on(async {
+        let (client_end, mut server_end) = client_stream();
+        let expected_session = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
+            0xdc, 0xfe,
+        ];
+        let handler = RecordingHandler {
+            unregistered: Mutex::new(Vec::new()),
+        };
+
+        let client_future = async move {
+            let mut rpc = RpcClient::new(client_end);
+            let capability = rpc.bootstrap().await.unwrap();
+            rpc.call(
+                capability,
+                SESSION_MANAGER_INTERFACE_ID,
+                1,
+                move |payload| {
+                    let mut parameters = payload.reborrow().init_content().init_as::<
+                        tunnelrpc_capnp::session_manager::unregister_udp_session_params::Builder,
+                    >();
+                    parameters.set_session_id(&expected_session);
+                    parameters.set_message("session closed");
+                    payload.reborrow().init_cap_table(0);
+                    Ok(())
+                },
+                |_results| Ok(()),
+            )
+            .await
+            .unwrap();
+        };
+        let server_future = async {
+            serve_cloudflared(&mut server_end, &handler).await.unwrap();
+        };
+
+        futures::future::join(client_future, server_future).await;
+
+        let recorded = handler.unregistered.lock().unwrap();
+        assert_eq!(
+            recorded.as_slice(),
+            &[(expected_session, "session closed".to_string())]
+        );
+    });
+}

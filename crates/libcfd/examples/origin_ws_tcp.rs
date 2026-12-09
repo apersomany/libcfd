@@ -55,7 +55,7 @@ impl StreamOrigin<WebSocketResponder> for EchoWebSocketOrigin {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
             headers.insert(
-                "Sec-WebSocket-Accept",
+                http::header::SEC_WEBSOCKET_ACCEPT,
                 websocket_accept(key).parse().unwrap(),
             );
             respond.upgrade(WebSocketConnection {

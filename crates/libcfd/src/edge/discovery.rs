@@ -5,7 +5,7 @@
 //! an IP, and fall back to the well-known edge hostnames when DNS fails.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
@@ -221,7 +221,7 @@ async fn query_srv(
     query.extend_from_slice(&[0, 33]); // SRV
     query.extend_from_slice(&[0, 1]); // IN
 
-    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    let socket = tokio::net::UdpSocket::bind(unspecified_bind_address(resolver)).await?;
     socket.connect(resolver).await?;
     socket.send(&query).await?;
 
@@ -233,6 +233,13 @@ async fn query_srv(
         return Ok(Vec::new());
     }
     parse_srv_response(&buffer[..timeout], identifier)
+}
+
+fn unspecified_bind_address(resolver: SocketAddr) -> SocketAddr {
+    match resolver {
+        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    }
 }
 
 fn parse_srv_response(bytes: &[u8], identifier: u16) -> io::Result<Vec<(String, u16)>> {
@@ -260,11 +267,20 @@ fn parse_srv_response(bytes: &[u8], identifier: u16) -> io::Result<Vec<(String, 
         tracing::debug!("dns srv response was truncated");
     }
 
+    let question_count = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
     let answer_count = u16::from_be_bytes([bytes[6], bytes[7]]) as usize;
     let mut position = 12usize;
     // Skip the question section.
-    position = skip_name(bytes, position)?;
-    position += 4; // qtype + qclass
+    for _ in 0..question_count {
+        position = skip_name(bytes, position)?;
+        if position + 4 > bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated dns question",
+            ));
+        }
+        position += 4; // qtype + qclass
+    }
 
     let mut records = Vec::new();
     for _ in 0..answer_count {
@@ -315,6 +331,9 @@ fn skip_name(bytes: &[u8], mut position: usize) -> io::Result<usize> {
             return Ok(position + 1);
         }
         if length & 0xc0 == 0xc0 {
+            if position + 1 >= bytes.len() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad pointer"));
+            }
             return Ok(position + 2);
         }
         if length & 0xc0 != 0 {
@@ -531,5 +550,51 @@ mod tests {
                 "8.8.8.8:53".parse().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn binds_unspecified_address_matching_resolver_family() {
+        let ipv4_resolver: SocketAddr = "1.1.1.1:53".parse().unwrap();
+        assert_eq!(
+            unspecified_bind_address(ipv4_resolver),
+            "0.0.0.0:0".parse().unwrap()
+        );
+
+        let ipv6_resolver: SocketAddr = "[2606:4700:4700::1111]:53".parse().unwrap();
+        assert_eq!(
+            unspecified_bind_address(ipv6_resolver),
+            "[::]:0".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn parses_zero_question_srv_response() {
+        // Header with zero questions and one SRV answer.
+        let mut bytes = vec![0x12, 0x34]; // id
+        bytes.extend_from_slice(&[0x81, 0x80, 0, 0, 0, 1, 0, 0, 0, 0]);
+        // Answer owner name: root label (0).
+        bytes.push(0);
+        bytes.extend_from_slice(&[0, 33, 0, 1]); // type SRV, class IN
+        bytes.extend_from_slice(&[0, 0, 0, 60]); // ttl
+        let mut rdata = vec![0, 0, 0, 0]; // priority, weight
+        rdata.extend_from_slice(&7844u16.to_be_bytes());
+        rdata.extend_from_slice(&[7]);
+        rdata.extend_from_slice(b"region1");
+        rdata.extend_from_slice(&[3]);
+        rdata.extend_from_slice(b"com");
+        rdata.push(0);
+        bytes.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&rdata);
+
+        let records = parse_srv_response(&bytes, 0x1234).unwrap();
+        assert_eq!(records, vec![("region1.com".to_string(), 7844)]);
+    }
+
+    #[test]
+    fn rejects_truncated_question_trailer() {
+        // One question with a complete root name (0) followed by only 2 of the 4 trailer bytes.
+        let bytes = [0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 33];
+        let error = parse_srv_response(&bytes, 0x1234).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 }

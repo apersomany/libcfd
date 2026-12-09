@@ -79,23 +79,20 @@ pub(crate) fn encode_response_headers(response: &Response) -> http::HeaderMap {
     let mut headers = http::HeaderMap::new();
     let mut user_headers: Vec<(String, String)> = Vec::new();
     for (name, value) in response.headers.iter() {
-        let value = match value.to_str() {
-            Ok(s) => s.to_string(),
-            Err(_) => String::from_utf8_lossy(value.as_bytes()).to_string(),
-        };
         let lower = name.as_str().to_ascii_lowercase();
         if lower == "content-length" {
-            headers.append(name.clone(), http::HeaderValue::from_str(&value).unwrap());
+            headers.append(name.clone(), value.clone());
         }
         if lower == TRACING_INTERNAL_HEADER {
-            headers.insert(
-                "Cf-Int-Cloudflared-Tracing",
-                http::HeaderValue::from_str(&value).unwrap(),
-            );
+            headers.insert(TRACING_INTERNAL_HEADER, value.clone());
             continue;
         }
+        let value_text = match value.to_str() {
+            Ok(text) => text.to_string(),
+            Err(_) => String::from_utf8_lossy(value.as_bytes()).to_string(),
+        };
         if !is_control_response_header(&lower) || is_websocket_client_header(&lower) {
-            user_headers.push((name.as_str().to_string(), value));
+            user_headers.push((name.as_str().to_string(), value_text));
         }
     }
     if !user_headers.is_empty() {
@@ -191,5 +188,39 @@ mod tests {
         assert!(user.contains(&("content-length".to_string(), "5".to_string())));
         assert!(user.contains(&("content-type".to_string(), "text/plain".to_string())));
         assert!(user.contains(&("upgrade".to_string(), "websocket".to_string())));
+    }
+
+    #[test]
+    fn response_headers_preserve_tracing_header() {
+        let mut origin_headers = http::HeaderMap::new();
+        origin_headers.insert(
+            TRACING_INTERNAL_HEADER,
+            http::HeaderValue::from_static("trace-token-123"),
+        );
+        origin_headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/plain"),
+        );
+        let response = Response::new(
+            http::StatusCode::OK,
+            origin_headers,
+            crate::origin::Body::empty(),
+        );
+        let headers = encode_response_headers(&response);
+        assert_eq!(
+            headers.get(TRACING_INTERNAL_HEADER).unwrap(),
+            "trace-token-123"
+        );
+        let serialized = headers
+            .get(RESPONSE_USER_HEADERS)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let user = deserialize_headers(serialized);
+        assert!(
+            !user
+                .iter()
+                .any(|(header_name, _)| header_name == TRACING_INTERNAL_HEADER)
+        );
     }
 }

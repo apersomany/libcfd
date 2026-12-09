@@ -25,7 +25,7 @@ pub use http::HttpOrigin;
 #[cfg(edge_conn)]
 pub(crate) use pump::pump;
 pub use pump::websocket_accept;
-#[cfg(edge_conn)]
+#[cfg_attr(not(edge_conn), allow(unused_imports))]
 pub(crate) use responder::wait_outcome;
 pub use responder::{HttpResponder, StreamResponder, TcpResponder, WebSocketResponder};
 pub use stream::{ReadHalf, Stream, StreamOrigin, WebSocketConnection, WriteHalf};

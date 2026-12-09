@@ -164,18 +164,23 @@ impl AsyncRead for AxumBodyReader {
             }
             if let Some(chunk) = self.chunk.take() {
                 if self.position < chunk.len() {
-                    let n = std::cmp::min(chunk.len() - self.position, buffer.len());
-                    buffer[..n].copy_from_slice(&chunk[self.position..self.position + n]);
-                    self.position += n;
+                    let count = std::cmp::min(chunk.len() - self.position, buffer.len());
+                    buffer[..count].copy_from_slice(&chunk[self.position..self.position + count]);
+                    self.position += count;
                     if self.position < chunk.len() {
                         self.chunk = Some(chunk);
+                    } else {
+                        self.position = 0;
                     }
-                    return Poll::Ready(Ok(n));
+                    return Poll::Ready(Ok(count));
                 }
                 self.position = 0;
             }
             match self.stream.as_mut().poll_next(cx) {
-                Poll::Ready(Some(Ok(chunk))) => self.chunk = Some(chunk),
+                Poll::Ready(Some(Ok(chunk))) => {
+                    self.chunk = Some(chunk);
+                    self.position = 0;
+                }
                 Poll::Ready(Some(Err(e))) => {
                     return Poll::Ready(Err(std::io::Error::other(e)));
                 }
@@ -252,5 +257,28 @@ mod tests {
         );
         let response = await_response(&origin, request).await;
         assert_eq!(response.status, http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn axum_body_reader_preserves_bytes_across_multiple_chunks() {
+        use futures_util::io::AsyncReadExt;
+
+        let chunks: Vec<std::result::Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from_static(b"abcdef")),
+            Ok(Bytes::from_static(b"12")),
+            Ok(Bytes::from_static(b"ghijklmno")),
+        ];
+        let body = AxumBody::from_stream(futures_util::stream::iter(chunks));
+        let mut reader = AxumBodyReader::new(body.into_data_stream());
+        let mut collected = Vec::new();
+        let mut buffer = [0u8; 3];
+        loop {
+            let bytes_read = reader.read(&mut buffer).await.unwrap();
+            if bytes_read == 0 {
+                break;
+            }
+            collected.extend_from_slice(&buffer[..bytes_read]);
+        }
+        assert_eq!(collected, b"abcdef12ghijklmno");
     }
 }

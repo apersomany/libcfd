@@ -18,7 +18,7 @@ use super::H2Shared;
 use super::StreamType;
 use super::classify;
 use super::headers::{INTERNAL_UPGRADE_HEADER, encode_response_headers};
-use super::stream::{ReceiveStreamReader, SendStreamWriter};
+use super::stream::{ReceiveStreamReader, SendStreamWriter, drain_unread_body};
 use super::websocket_accept;
 
 pub(crate) async fn handle_stream(
@@ -43,19 +43,16 @@ async fn handle_h2_http(
     let (parts, body) = request.into_parts();
     let mut headers = parts.headers;
     headers.remove(INTERNAL_UPGRADE_HEADER);
-    let request = Request::new(
-        parts.method,
-        parts.uri,
-        headers,
-        Body::from_reader(ReceiveStreamReader::new(body)),
-    );
+    let (reader, unread_body) = ReceiveStreamReader::with_unread_return(body);
+    let request = Request::new(parts.method, parts.uri, headers, Body::from_reader(reader));
     let (responder, receiver) = HttpResponder::channel();
     shared.origin.http.handle(request, responder);
-    let response = match wait_outcome(receiver).await {
-        Ok(response) => response,
-        Err(message) => return write_h2_error(respond, &message).await,
-    };
-    write_h2_response(respond, response).await
+    match wait_outcome(receiver).await {
+        Ok(response) => write_h2_response(respond, response).await?,
+        Err(message) => write_h2_error(respond, &message).await?,
+    }
+    drain_unread_body(unread_body).await;
+    Ok(())
 }
 
 async fn handle_h2_websocket(

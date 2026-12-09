@@ -243,7 +243,7 @@ async fn write_stream_error(stream: &QuicStream, message: &str) -> Result<()> {
         metadata: vec![(HTTP_STATUS_KEY.to_string(), "502".to_string())],
     };
     write_response_preamble(&mut response_stream, &connect_response).await?;
-    stream.cancel_write();
+    response_stream.finish();
     Ok(())
 }
 

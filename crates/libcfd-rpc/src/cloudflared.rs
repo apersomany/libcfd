@@ -125,6 +125,13 @@ where
                             build_register_udp_session_return(question, &response)?
                         }
                         Method::UnregisterUdpSession => {
+                            let parameters = call.reborrow().get_params()?.get_content().get_as::<
+                                tunnelrpc_capnp::session_manager::unregister_udp_session_params::Reader<'_>,
+                            >()?;
+                            handler.unregister_udp_session(
+                                &session_identifier_bytes(parameters.get_session_id()?),
+                                parameters.get_message()?.to_str()?,
+                            );
                             build_unregister_udp_session_return(question)?
                         }
                         Method::Unknown => {
