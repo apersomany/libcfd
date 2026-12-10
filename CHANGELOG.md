@@ -24,6 +24,7 @@
 - Quick tunnel creation uses one timeout for the whole request, limits the response size, and handles chunked responses.
 - Credentials files and connector tokens are validated the same way.
 - Shutdown during registration closes the QUIC connection cleanly.
+- `Transport::Auto` falls back to HTTP/2 after `maximum_quic_failures` failed QUIC connections. It used to count one failure per pass over every edge address, so on networks that drop UDP the fallback took about 20 minutes.
 
 ### Examples
 

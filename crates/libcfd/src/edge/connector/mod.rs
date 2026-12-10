@@ -110,10 +110,6 @@ impl EdgeConnector {
                     continue;
                 }
             };
-            #[cfg(quic_any)]
-            let mut quic_broken = false;
-            #[cfg(not(quic_any))]
-            let _quic_broken = false;
             for edge in &edges {
                 let established = tokio::select! {
                     _ = &mut shutdown => return Ok(()),
@@ -169,26 +165,33 @@ impl EdgeConnector {
                         tracing::warn!(address = %edge.address, ?transport, "edge connection failed: {error}");
                     }
                 }
-                #[cfg(quic_any)]
-                if quic_timed_out && transport == Transport::Quic {
-                    quic_broken = true;
-                }
-                if let Some(registered_at) = registered_at
-                    && registered_at.elapsed() >= self.options.grace_period
-                {
+                let healthy = registered_at.is_some_and(|registered_at| {
+                    registered_at.elapsed() >= self.options.grace_period
+                });
+                if healthy {
                     attempt = 0;
                     tracing::debug!("reconnect backoff reset after a healthy connection period");
                 }
-            }
-            #[cfg(quic_any)]
-            if transport == Transport::Quic {
-                if quic_broken {
-                    // An idle-timeout QUIC failure falls back immediately (cloudflared's isQuicBroken path).
-                    quic_failures = quic_failures
-                        .saturating_add(1)
-                        .max(self.options.maximum_quic_failures);
-                } else {
-                    quic_failures = quic_failures.saturating_add(1);
+                #[cfg(quic_any)]
+                if transport == Transport::Quic {
+                    quic_failures = if healthy {
+                        0
+                    } else if quic_timed_out {
+                        // An idle timeout means UDP is being dropped, so fall
+                        // back at once, as cloudflared does.
+                        self.options.maximum_quic_failures
+                    } else {
+                        quic_failures.saturating_add(1)
+                    };
+                    let next = select_transport(
+                        self.options.transport,
+                        quic_failures,
+                        self.options.maximum_quic_failures,
+                    );
+                    if next != Transport::Quic {
+                        tracing::info!(quic_failures, "falling back from QUIC to HTTP/2");
+                        break;
+                    }
                 }
             }
             attempt = attempt.saturating_add(1);
