@@ -17,6 +17,22 @@ pub mod run;
 #[cfg(quic_quinn)]
 pub mod websocket;
 
+/// Socket setup for every socket libcfd opens during a live test. Set
+/// `LIBCFD_LIVE_BIND_DEVICE` to bind them to one network interface, for
+/// example a VPN that can reach the edge when the default route cannot.
+pub fn configure_socket() -> Option<libcfd::ConfigureSocket> {
+    let device = std::env::var("LIBCFD_LIVE_BIND_DEVICE").ok()?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        tracing::info!(%device, "binding libcfd sockets to a network interface");
+        Some(std::sync::Arc::new(move |socket| {
+            socket2::SockRef::from(socket).bind_device(Some(device.as_bytes()))
+        }))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    panic!("LIBCFD_LIVE_BIND_DEVICE={device} is only supported on Linux")
+}
+
 /// Initializes a tracing subscriber once; safe to call from every test.
 pub fn initialize_logging() {
     let level = std::env::var("RUST_LOG")

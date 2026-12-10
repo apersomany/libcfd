@@ -69,6 +69,7 @@ pub fn start(
         backoff: Duration::from_secs(1),
         on_remote_configuration,
         on_connected: Some(on_connected),
+        configure_socket: super::configure_socket(),
         ..EdgeOptions::default()
     };
     let connector = EdgeConnector::new(options);
@@ -249,7 +250,10 @@ async fn attempt_quick_http(
     );
     let expected = format!("{label}:{path}");
     let polled = match wait_connected(&run).await {
-        Ok(()) => poll_public(&run, &hostname, path, &expected).await,
+        Ok(()) => {
+            super::state::mark_quick_connected();
+            poll_public(&run, &hostname, path, &expected).await
+        }
         Err(error) => Err(error),
     };
     let served = handler.served();
@@ -291,7 +295,10 @@ async fn attempt_quick_websocket(
         None,
     );
     let websocket_result = match wait_connected(&run).await {
-        Ok(()) => super::websocket::websocket_echo_round_trip(&hostname, "/ws").await,
+        Ok(()) => {
+            super::state::mark_quick_connected();
+            super::websocket::websocket_echo_round_trip(&hostname, "/ws").await
+        }
         Err(error) => Err(error),
     };
     let shutdown = shutdown_bounded(run).await;

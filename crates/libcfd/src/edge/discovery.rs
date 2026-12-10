@@ -5,10 +5,11 @@
 //! an IP, and fall back to the well-known edge hostnames when DNS fails.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
+use crate::socket::{self, ConfigureSocket, SocketPurpose};
 
 const SRV_SERVICE: &str = "v2-origintunneld";
 const SRV_PROTOCOL: &str = "tcp";
@@ -34,13 +35,14 @@ pub(crate) struct EdgeAddress {
 pub(crate) async fn discover_edges(
     region: Option<&str>,
     ip_version: Option<&str>,
+    configure_socket: Option<&ConfigureSocket>,
 ) -> Result<Vec<EdgeAddress>> {
     let service = match region {
         Some(region) if !region.is_empty() => format!("{region}-{SRV_SERVICE}"),
         _ => SRV_SERVICE.to_string(),
     };
     let mut edges = Vec::new();
-    match srv_lookup(&service, SRV_PROTOCOL, SRV_NAME).await {
+    match srv_lookup(&service, SRV_PROTOCOL, SRV_NAME, configure_socket).await {
         Ok(records) if !records.is_empty() => {
             for (host, port) in records {
                 for ip in resolve_host(&host, ip_version).await {
@@ -92,10 +94,15 @@ async fn resolve_host(host: &str, ip_version: Option<&str>) -> Vec<IpAddr> {
 }
 
 /// Returns `(hostname, port)` pairs from the SRV records.
-async fn srv_lookup(service: &str, protocol: &str, name: &str) -> io::Result<Vec<(String, u16)>> {
+async fn srv_lookup(
+    service: &str,
+    protocol: &str,
+    name: &str,
+    configure_socket: Option<&ConfigureSocket>,
+) -> io::Result<Vec<(String, u16)>> {
     let resolver = resolver_address().await;
     for address in resolver {
-        match query_srv(address, service, protocol, name).await {
+        match query_srv(address, service, protocol, name, configure_socket).await {
             Ok(records) if !records.is_empty() => return Ok(records),
             Ok(_) => continue,
             Err(error) => tracing::debug!(%address, "srv query failed: {error}"),
@@ -209,6 +216,7 @@ async fn query_srv(
     service: &str,
     protocol: &str,
     name: &str,
+    configure_socket: Option<&ConfigureSocket>,
 ) -> io::Result<Vec<(String, u16)>> {
     let mut question_name = Vec::new();
     encode_name(&mut question_name, service)?;
@@ -228,7 +236,11 @@ async fn query_srv(
     query.extend_from_slice(&DNS_TYPE_SRV.to_be_bytes());
     query.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
 
-    let socket = tokio::net::UdpSocket::bind(unspecified_bind_address(resolver)).await?;
+    let socket = tokio::net::UdpSocket::from_std(socket::bind_udp(
+        resolver,
+        SocketPurpose::EdgeDiscovery,
+        configure_socket,
+    )?)?;
     socket.connect(resolver).await?;
     socket.send(&query).await?;
 
@@ -240,13 +252,6 @@ async fn query_srv(
         return Ok(Vec::new());
     }
     parse_srv_response(&buffer[..bytes_received], identifier)
-}
-
-fn unspecified_bind_address(resolver: SocketAddr) -> SocketAddr {
-    match resolver {
-        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-    }
 }
 
 fn parse_srv_response(bytes: &[u8], identifier: u16) -> io::Result<Vec<(String, u16)>> {
@@ -589,18 +594,31 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unspecified_bind_address_matches_resolver_family() {
-        let ipv4_resolver: SocketAddr = "1.1.1.1:53".parse().unwrap();
-        assert_eq!(
-            unspecified_bind_address(ipv4_resolver),
-            "0.0.0.0:0".parse().unwrap()
-        );
+    #[tokio::test]
+    async fn srv_query_socket_goes_through_configure_socket() {
+        let resolver: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let configure: ConfigureSocket = {
+            let seen = seen.clone();
+            std::sync::Arc::new(move |socket| {
+                seen.lock().unwrap().push((socket.purpose(), socket.peer()));
+                Err(io::Error::other("refused"))
+            })
+        };
 
-        let ipv6_resolver: SocketAddr = "[2606:4700:4700::1111]:53".parse().unwrap();
+        let result = query_srv(
+            resolver,
+            SRV_SERVICE,
+            SRV_PROTOCOL,
+            SRV_NAME,
+            Some(&configure),
+        )
+        .await;
+
+        assert!(result.is_err());
         assert_eq!(
-            unspecified_bind_address(ipv6_resolver),
-            "[::]:0".parse().unwrap()
+            *seen.lock().unwrap(),
+            [(SocketPurpose::EdgeDiscovery, resolver)]
         );
     }
 }

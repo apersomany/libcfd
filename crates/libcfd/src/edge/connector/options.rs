@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::edge::RemoteConfiguration;
+use crate::socket::ConfigureSocket;
 
 /// The transport used for a tunnel connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +58,9 @@ pub struct EdgeOptions {
     pub on_remote_configuration: Option<Arc<dyn Fn(RemoteConfiguration) + Send + Sync>>,
     /// Called when the connection has successfully registered with the edge.
     pub on_connected: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Adjusts each socket opened for edge discovery and edge connections
+    /// before it binds or connects. See [`ConfigureSocket`].
+    pub configure_socket: Option<ConfigureSocket>,
 }
 
 impl std::fmt::Debug for EdgeOptions {
@@ -80,6 +84,10 @@ impl std::fmt::Debug for EdgeOptions {
                 "on_connected",
                 &self.on_connected.as_ref().map(|_| "<callback>"),
             )
+            .field(
+                "configure_socket",
+                &self.configure_socket.as_ref().map(|_| "<callback>"),
+            )
             .finish()
     }
 }
@@ -98,6 +106,7 @@ impl Default for EdgeOptions {
             maximum_quic_failures: 5,
             on_remote_configuration: None,
             on_connected: None,
+            configure_socket: None,
         }
     }
 }

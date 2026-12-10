@@ -6,7 +6,9 @@
 //! real secrets and is created owner-only.
 //!
 //! - `quick_tunnel.json`: the cached quick tunnel, reused until the edge
-//!   rejects it. Set `LIBCFD_LIVE_FRESH=1` to replace it once per run.
+//!   rejects it or it has been idle for ten minutes. Set
+//!   `LIBCFD_LIVE_FRESH=1` to replace it once per run.
+//! - `quick_tunnel_last_connected`: when the cached tunnel last connected.
 //! - `quick_tunnel_cooldown`: written when the quick tunnel API rate-limits
 //!   us, so later tests fail fast instead of asking again.
 //! - `named_tunnel.json`: the `NAMED_TUNNEL_TOKEN` tunnel, written as a
@@ -26,6 +28,13 @@ use libcfd::{QuickTunnel, QuickTunnelOptions, create_quick_tunnel};
 
 #[cfg(feature = "quick-tunnel")]
 use super::{DNS_WAIT, POLL_INTERVAL};
+
+/// How long a quick tunnel may go without a connection before the cache
+/// treats it as deleted. The edge removes idle quick tunnels after a few
+/// minutes and then answers "Tunnel not found" as a retryable error, so
+/// waiting for a rejection is not enough.
+#[cfg(feature = "quick-tunnel")]
+const QUICK_TUNNEL_IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 /// How long to stop creating quick tunnels after the API rate-limits us.
 #[cfg(feature = "quick-tunnel")]
@@ -194,6 +203,31 @@ fn quick_tunnel_file() -> PathBuf {
 }
 
 #[cfg(feature = "quick-tunnel")]
+fn last_connected_file() -> PathBuf {
+    state_file("quick_tunnel_last_connected").expect("create live-test state directory")
+}
+
+/// Records that the cached quick tunnel connected to the edge just now.
+#[cfg(feature = "quick-tunnel")]
+pub fn mark_quick_connected() {
+    atomic_write(
+        &last_connected_file(),
+        unix_seconds_now().to_string().as_bytes(),
+    )
+    .expect("write quick tunnel connection time");
+}
+
+#[cfg(feature = "quick-tunnel")]
+fn quick_tunnel_idle_too_long() -> bool {
+    let last_connected: Option<u64> = std::fs::read_to_string(last_connected_file())
+        .ok()
+        .and_then(|contents| contents.trim().parse().ok());
+    last_connected.is_none_or(|last_connected| {
+        unix_seconds_now().saturating_sub(last_connected) > QUICK_TUNNEL_IDLE_LIMIT.as_secs()
+    })
+}
+
+#[cfg(feature = "quick-tunnel")]
 fn cooldown_file() -> PathBuf {
     state_file("quick_tunnel_cooldown").expect("create live-test state directory")
 }
@@ -258,12 +292,16 @@ fn fresh_tunnel_requested() -> bool {
 }
 
 /// Returns the cached quick tunnel, or creates and caches one. The cache is
-/// trusted until the edge rejects the tunnel; see [`invalidate_quick`].
+/// trusted until the edge rejects the tunnel or it goes idle.
 #[cfg(feature = "quick-tunnel")]
 pub async fn quick_tunnel() -> QuickTunnelSession {
     let lock = StateLock::acquire().expect("acquire live state lock");
     if fresh_tunnel_requested() {
         tracing::info!("LIBCFD_LIVE_FRESH is set; replacing the cached quick tunnel");
+        invalidate_quick();
+    }
+    if quick_tunnel_idle_too_long() && load_quick_tunnel().is_some() {
+        tracing::info!("cached quick tunnel has been idle too long; replacing it");
         invalidate_quick();
     }
     if let Some(tunnel) = load_quick_tunnel() {
@@ -282,7 +320,11 @@ pub async fn quick_tunnel() -> QuickTunnelSession {
         );
     }
     tracing::info!("no cached quick tunnel; creating one");
-    let tunnel = match create_quick_tunnel(&QuickTunnelOptions::default()).await {
+    let options = QuickTunnelOptions {
+        configure_socket: super::configure_socket(),
+        ..QuickTunnelOptions::default()
+    };
+    let tunnel = match create_quick_tunnel(&options).await {
         Ok(tunnel) => tunnel,
         Err(error) => {
             if error.to_string().contains("status 429") {
@@ -292,6 +334,7 @@ pub async fn quick_tunnel() -> QuickTunnelSession {
         }
     };
     save_quick_tunnel(&tunnel);
+    mark_quick_connected();
     let resolves = wait_for_resolution(&tunnel.hostname).await;
     tracing::info!(hostname = %tunnel.hostname, resolves, "created and cached a quick tunnel");
     QuickTunnelSession {

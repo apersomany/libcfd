@@ -15,10 +15,13 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_io::{AsyncRead, AsyncWrite};
-use quinn::{Connection as QuinnConnection, Endpoint, IdleTimeout, TransportConfig, VarInt};
+use quinn::{
+    Connection as QuinnConnection, Endpoint, EndpointConfig, IdleTimeout, TransportConfig, VarInt,
+};
 
 use crate::edge::transport::tls;
 use crate::error::{Error, Result};
+use crate::socket::{self, ConfigureSocket, SocketPurpose};
 
 use super::{
     CONNECTION_RECEIVE_WINDOW, EDGE_ALPN, EDGE_SNI, KEEPALIVE_INTERVAL, MAXIMUM_DATAGRAM_SIZE,
@@ -50,13 +53,15 @@ impl QuicConnection {
     pub(crate) async fn connect(
         peer: SocketAddr,
         ca_certificate_pem: Option<&[u8]>,
+        configure_socket: Option<&ConfigureSocket>,
     ) -> Result<QuicConnection> {
-        let local = if peer.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        };
-        let mut endpoint = Endpoint::client(local.parse().expect("static bind address"))?;
+        let socket = socket::bind_udp(peer, SocketPurpose::Edge, configure_socket)?;
+        let mut endpoint = Endpoint::new(
+            EndpointConfig::default(),
+            None,
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )?;
         let mut client_configuration = client_configuration(ca_certificate_pem)?;
         client_configuration.transport_config(Arc::new(transport_configuration()));
         endpoint.set_default_client_config(client_configuration);

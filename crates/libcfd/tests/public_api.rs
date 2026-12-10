@@ -182,10 +182,48 @@ fn edge_options_debug_formats_callbacks() {
     let options = libcfd::EdgeOptions {
         on_connected: Some(Arc::new(|| {})),
         on_remote_configuration: Some(Arc::new(|_| {})),
+        configure_socket: Some(Arc::new(|_| Ok(()))),
         ..Default::default()
     };
 
     let debug_output = format!("{options:?}");
     assert!(debug_output.contains("on_connected: Some(\"<callback>\")"));
     assert!(debug_output.contains("on_remote_configuration: Some(\"<callback>\")"));
+    assert!(debug_output.contains("configure_socket: Some(\"<callback>\")"));
+}
+
+#[cfg(feature = "quick-tunnel")]
+#[tokio::test]
+async fn quick_tunnel_api_socket_goes_through_configure_socket() {
+    use std::sync::{Arc, Mutex};
+
+    use libcfd::{SocketKind, SocketPurpose};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let options = libcfd::QuickTunnelOptions {
+        service_url: format!("https://{address}"),
+        configure_socket: Some({
+            let seen = seen.clone();
+            Arc::new(move |socket| {
+                seen.lock()
+                    .unwrap()
+                    .push((socket.kind(), socket.purpose(), socket.peer()));
+                Err(std::io::Error::other("refused by configure_socket"))
+            })
+        }),
+        ..Default::default()
+    };
+
+    let error = libcfd::create_quick_tunnel(&options).await.unwrap_err();
+
+    assert!(
+        error.to_string().contains("refused by configure_socket"),
+        "{error}"
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(SocketKind::Tcp, SocketPurpose::QuickTunnelApi, address)]
+    );
 }

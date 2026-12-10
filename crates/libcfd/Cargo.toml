@@ -24,6 +24,7 @@ quick-tunnel = [
     "dep:serde",
     "dep:serde_json",
     "dep:uuid",
+    "dep:socket2",
 ]
 # Named Tunnel support: `NamedTunnel` and the credentials-file loader.
 named-tunnel = ["dep:serde", "dep:serde_json", "dep:uuid"]
@@ -31,8 +32,8 @@ named-tunnel = ["dep:serde", "dep:serde_json", "dep:uuid"]
 # enable `quic-edge-quiche` to use quiche (BoringSSL via `boring`) instead.
 # The backends are mutually exclusive: quiche wins when both are enabled.
 quic-edge = ["quic-edge-quinn"]
-quic-edge-quinn = ["dep:quinn", "dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
-quic-edge-quiche = ["dep:quiche", "dep:boring", "dep:rustls-pki-types"]
+quic-edge-quinn = ["dep:quinn", "dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots", "dep:socket2"]
+quic-edge-quiche = ["dep:quiche", "dep:boring", "dep:rustls-pki-types", "dep:socket2"]
 # HTTP/2 edge transport.
 h2-edge = [
     "dep:h2",
@@ -42,6 +43,7 @@ h2-edge = [
     "dep:rustls-pki-types",
     "dep:webpki-roots",
     "dep:serde_json",
+    "dep:socket2",
 ]
 # Adapter letting an axum Router serve as an HttpOrigin (HTTP only; see docs).
 axum-origin = ["dep:axum", "dep:tower", "dep:bytes"]
@@ -64,6 +66,7 @@ rustls-pki-types = { version = "1.15", optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
 serde_json = { version = "1.0", optional = true }
 sha1 = "0.11"
+socket2 = { version = "0.6", optional = true }
 thiserror = "2.0"
 tokio = { version = "1.53", default-features = false, features = ["net", "rt", "time", "io-util", "sync", "macros", "fs"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["logging", "ring", "tls12"] }
@@ -78,6 +81,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-pki-types = "1.15"
 serde_json = "1.0"
+socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1.53", features = ["rt-multi-thread", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio-tungstenite = { version = "0.30", default-features = false }

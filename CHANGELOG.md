@@ -9,7 +9,12 @@
 - The public error enums in both crates are `#[non_exhaustive]`, because their variants depend on enabled features. Add a wildcard arm to exhaustive matches.
 - Renamed `RunOptions::ca_cert_pem` and `EdgeOptions::ca_cert_pem` to `ca_certificate_pem`.
 - Renamed `QuickTunnel::secret` to `tunnel_secret`, matching `NamedTunnel`. The serialized field is still `secret`, so saved quick tunnels still load.
+- `EdgeOptions`, `RunOptions` and `QuickTunnelOptions` have a new `configure_socket` field. Struct literals that list every field need `..Default::default()`.
 - libcfd-rpc: renamed `ClientInformation::arch` to `architecture` and `TunnelAuth` to `TunnelAuthentication`. `quic::encode_connect_request` and `encode_connect_response` return bytes, and the unused `write_connect_request` and `read_connect_response` are gone.
+
+### Added
+
+- `configure_socket` lets you adjust every socket libcfd opens before it binds or connects: bind it to a network interface, set a firewall mark, change buffer sizes. The callback receives a `NewSocket` that says what the socket is for and borrows the operating-system socket, so it works with `socket2` or any other socket library. Host names are still resolved by the system resolver.
 
 ### Fixes
 

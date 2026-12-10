@@ -24,6 +24,7 @@ use crate::edge::event::Event;
 use crate::edge::transport::tls;
 use crate::error::{Error, Result};
 use crate::origin::Origin;
+use crate::socket::{self, ConfigureSocket, SocketPurpose};
 use crate::tunnel::Tunnel;
 
 pub(crate) use crate::origin::websocket_accept;
@@ -63,11 +64,12 @@ impl H2EdgeConnection {
     pub(crate) async fn connect(
         peer: SocketAddr,
         ca_certificate_pem: Option<&[u8]>,
+        configure_socket: Option<&ConfigureSocket>,
     ) -> Result<H2EdgeConnection> {
         let configuration = tls::tls_client_configuration(ca_certificate_pem)?;
         let connector = tokio_rustls::TlsConnector::from(Arc::new(configuration));
 
-        let tcp = TcpStream::connect(peer).await?;
+        let tcp = socket::connect_tcp(peer, SocketPurpose::Edge, configure_socket).await?;
         let local_ip = control::socket_ip_bytes(&tcp.local_addr()?);
         let server_name = rustls_pki_types::ServerName::try_from(EDGE_H2_SNI.to_string())
             .map_err(|error| Error::h2(format!("invalid edge sni: {error}")))?;

@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::socket::ConfigureSocket;
 
 use super::parse_tunnel_identifier;
 
@@ -14,13 +15,30 @@ use super::parse_tunnel_identifier;
 pub const DEFAULT_QUICK_SERVICE_URL: &str = "https://api.trycloudflare.com";
 
 /// Options for [`create_quick_tunnel`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct QuickTunnelOptions {
     /// Base URL of the quick tunnel service. Defaults to
     /// `"https://api.trycloudflare.com"`.
     pub service_url: String,
     /// HTTP timeout for the creation request.
     pub http_timeout: Duration,
+    /// Adjusts the socket opened for the API request before it connects.
+    /// See [`ConfigureSocket`].
+    pub configure_socket: Option<ConfigureSocket>,
+}
+
+impl std::fmt::Debug for QuickTunnelOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("QuickTunnelOptions")
+            .field("service_url", &self.service_url)
+            .field("http_timeout", &self.http_timeout)
+            .field(
+                "configure_socket",
+                &self.configure_socket.as_ref().map(|_| "<callback>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for QuickTunnelOptions {
@@ -28,6 +46,7 @@ impl Default for QuickTunnelOptions {
         Self {
             service_url: DEFAULT_QUICK_SERVICE_URL.to_string(),
             http_timeout: Duration::from_secs(15),
+            configure_socket: None,
         }
     }
 }
@@ -129,7 +148,13 @@ pub async fn create_quick_tunnel(options: &QuickTunnelOptions) -> Result<QuickTu
         http::header::USER_AGENT,
         format!("cloudflared/{}", env!("CARGO_PKG_VERSION")),
     )];
-    let (status, body) = api::post_empty(&url, &headers, options.http_timeout).await?;
+    let (status, body) = api::post_empty(
+        &url,
+        &headers,
+        options.http_timeout,
+        options.configure_socket.as_ref(),
+    )
+    .await?;
     if status >= 300 {
         let message = String::from_utf8_lossy(&body);
         return Err(Error::quick_tunnel_api(format!(

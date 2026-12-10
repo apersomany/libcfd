@@ -9,9 +9,9 @@ use std::sync::Arc;
 use http::header::HeaderName;
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 use crate::error::{Error, Result};
+use crate::socket::{self, ConfigureSocket, SocketPurpose};
 
 const MAXIMUM_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -21,6 +21,7 @@ pub(crate) async fn post_empty(
     url: &str,
     headers: &[(HeaderName, String)],
     timeout: std::time::Duration,
+    configure_socket: Option<&ConfigureSocket>,
 ) -> Result<(u16, Vec<u8>)> {
     let uri = http::Uri::try_from(url)
         .map_err(|error| Error::quick_tunnel_response(format!("invalid api url: {error}")))?;
@@ -69,7 +70,7 @@ pub(crate) async fn post_empty(
                 Error::quick_tunnel_response(format!("could not resolve {host}:{port}"))
             })?;
 
-        let tcp = TcpStream::connect(address)
+        let tcp = socket::connect_tcp(address, SocketPurpose::QuickTunnelApi, configure_socket)
             .await
             .map_err(Error::quick_tunnel_request)?;
 

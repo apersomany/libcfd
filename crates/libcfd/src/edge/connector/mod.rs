@@ -17,6 +17,7 @@ use crate::edge::transport::h2::H2EdgeConnection;
 use crate::edge::transport::quic::QuicConnection;
 use crate::error::{Error, Result};
 use crate::origin::Origin;
+use crate::socket::ConfigureSocket;
 use crate::tunnel::Tunnel;
 
 use options::select_transport;
@@ -93,7 +94,11 @@ impl EdgeConnector {
                 .or_else(|| tunnel.region_override());
             let discovery = tokio::select! {
                 _ = &mut shutdown => return Ok(()),
-                result = discover_edges(region.as_deref(), self.options.edge_ip_version.as_deref()) => result,
+                result = discover_edges(
+                    region.as_deref(),
+                    self.options.edge_ip_version.as_deref(),
+                    self.options.configure_socket.as_ref(),
+                ) => result,
             };
             let edges = match discovery {
                 Ok(edges) => edges,
@@ -117,6 +122,7 @@ impl EdgeConnector {
                         transport,
                         edge.address,
                         self.options.ca_certificate_pem.as_deref(),
+                        self.options.configure_socket.as_ref(),
                         self.options.connect_timeout,
                     ) => result,
                 };
@@ -211,6 +217,7 @@ async fn build_connection(
     transport: Transport,
     edge: std::net::SocketAddr,
     ca_certificate_pem: Option<&[u8]>,
+    configure_socket: Option<&ConfigureSocket>,
     connect_timeout: std::time::Duration,
 ) -> Result<Box<dyn EdgeConnection>> {
     match transport {
@@ -218,7 +225,7 @@ async fn build_connection(
         Transport::Quic => {
             let connection = tokio::time::timeout(
                 connect_timeout,
-                QuicConnection::connect(edge, ca_certificate_pem),
+                QuicConnection::connect(edge, ca_certificate_pem, configure_socket),
             )
             .await
             .map_err(|_| Error::quic("edge connection timed out"))??;
@@ -228,7 +235,7 @@ async fn build_connection(
         Transport::H2 => {
             let connection = tokio::time::timeout(
                 connect_timeout,
-                H2EdgeConnection::connect(edge, ca_certificate_pem),
+                H2EdgeConnection::connect(edge, ca_certificate_pem, configure_socket),
             )
             .await
             .map_err(|_| Error::h2("edge connection timed out"))??;
@@ -236,5 +243,60 @@ async fn build_connection(
         }
         #[cfg(all(quic_any, feature = "h2-edge"))]
         Transport::Auto => unreachable!("transport selection resolves auto before connecting"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::socket::{SocketKind, SocketPurpose};
+
+    async fn socket_seen_by_callback(transport: Transport) -> (SocketKind, SocketPurpose) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let configure: ConfigureSocket = {
+            let seen = seen.clone();
+            Arc::new(move |socket| {
+                seen.lock().unwrap().push((socket.kind(), socket.purpose()));
+                Err(std::io::Error::other("refused"))
+            })
+        };
+
+        let result = build_connection(
+            transport,
+            "127.0.0.1:9".parse().unwrap(),
+            None,
+            Some(&configure),
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert!(
+            result.is_err(),
+            "the callback's error should fail the connection"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        seen[0]
+    }
+
+    #[cfg(quic_any)]
+    #[tokio::test]
+    async fn quic_edge_socket_goes_through_configure_socket() {
+        assert_eq!(
+            socket_seen_by_callback(Transport::Quic).await,
+            (SocketKind::Udp, SocketPurpose::Edge)
+        );
+    }
+
+    #[cfg(feature = "h2-edge")]
+    #[tokio::test]
+    async fn h2_edge_socket_goes_through_configure_socket() {
+        assert_eq!(
+            socket_seen_by_callback(Transport::H2).await,
+            (SocketKind::Tcp, SocketPurpose::Edge)
+        );
     }
 }

@@ -13,6 +13,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{Notify, watch};
 
 use crate::error::{Error, Result};
+use crate::socket::{self, ConfigureSocket, SocketPurpose};
 
 use super::{
     CONNECTION_RECEIVE_WINDOW, EDGE_ALPN, EDGE_SNI, KEEPALIVE_INTERVAL, MAXIMUM_DATAGRAM_SIZE,
@@ -53,11 +54,13 @@ impl QuicConnection {
     pub(crate) async fn connect(
         peer: SocketAddr,
         ca_certificate_pem: Option<&[u8]>,
+        configure_socket: Option<&ConfigureSocket>,
     ) -> Result<QuicConnection> {
-        let socket = match peer {
-            SocketAddr::V4(_) => UdpSocket::bind("0.0.0.0:0").await?,
-            SocketAddr::V6(_) => UdpSocket::bind("[::]:0").await?,
-        };
+        let socket = UdpSocket::from_std(socket::bind_udp(
+            peer,
+            SocketPurpose::Edge,
+            configure_socket,
+        )?)?;
         socket.connect(peer).await?;
         let local = socket.local_addr()?;
 

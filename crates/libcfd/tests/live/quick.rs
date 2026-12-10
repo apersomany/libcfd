@@ -6,9 +6,9 @@
 //! prerequisites.
 //!
 //! All tests share one cached quick tunnel, which is replaced only when the
-//! edge rejects it; see `support::state` for where it lives. The secret is
-//! never printed or logged. Live tests must run with a single test thread
-//! (`--test-threads=1`) because they reuse one tunnel identity.
+//! edge rejects it or it goes idle; see `support::state` for details. The
+//! secret is never printed or logged. Live tests must run with a single test
+//! thread (`--test-threads=1`) because they reuse one tunnel identity.
 
 #![cfg(feature = "quick-tunnel")]
 

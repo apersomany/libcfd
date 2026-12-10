@@ -82,6 +82,8 @@ mod error;
 pub mod origin;
 #[cfg(all(feature = "quick-tunnel", quic_any))]
 mod run;
+#[cfg(any(edge_connection, feature = "quick-tunnel"))]
+mod socket;
 #[cfg(any_tunnel)]
 pub mod tunnel;
 
@@ -99,6 +101,8 @@ pub use origin::{
 };
 #[cfg(all(feature = "quick-tunnel", quic_any))]
 pub use run::{RunOptions, run_quick_tunnel};
+#[cfg(any(edge_connection, feature = "quick-tunnel"))]
+pub use socket::{ConfigureSocket, NewSocket, SocketKind, SocketPurpose};
 #[cfg(feature = "named-tunnel")]
 pub use tunnel::NamedTunnel;
 #[cfg(any_tunnel)]
