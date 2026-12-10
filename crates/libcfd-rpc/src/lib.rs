@@ -1,28 +1,27 @@
 #![warn(missing_docs)]
 
-//! Cloudflare Tunnel RPC for [`libcfd`](https://docs.rs/libcfd).
+//! Cap'n Proto message codecs and a minimal RPC client for [`libcfd`](https://docs.rs/libcfd).
 //!
-//! This crate implements the Cap'n Proto messages and the minimal RPC client
-//! that `libcfd` uses to register tunnel connections with the edge. Most
-//! applications should depend on `libcfd` and not use this crate directly.
+//! Most applications should depend on `libcfd` rather than this crate directly.
 //!
-//! [`tunnel::TunnelClient`] is the typed registration API.
+//! [`tunnel::TunnelClient`] provides the typed registration API, and
 //! [`RpcClient::call`] is the lower-level call boundary. Both run over any
-//! [`AsyncStream`] (`futures_io` traits) and return `Send` futures.
+//! [`AsyncStream`] (`futures-io` traits) and return `Send` futures.
 
 /// Server side of the edge's `CloudflaredServer` calls.
 pub mod cloudflared;
-/// RPC errors.
+/// RPC error types.
 pub mod error;
-/// Stream framing and message I/O.
+/// Cap'n Proto stream framing and message I/O.
 pub mod io;
-/// Plain-Rust types for the QUIC per-stream metadata protocol.
+/// QUIC per-stream metadata protocol types and codecs.
 pub mod quic;
-/// The minimal Cap'n Proto RPC client.
+/// Minimal Cap'n Proto RPC client and message reader.
 pub mod rpc;
-/// The typed tunnel registration facade.
+/// Typed tunnel registration client.
 pub mod tunnel;
 
+/// Generated Cap'n Proto bindings for `rpc.capnp`.
 pub mod rpc_capnp {
     #![allow(clippy::all)]
     #![allow(unused_imports)]
@@ -30,6 +29,7 @@ pub mod rpc_capnp {
     include!(concat!(env!("OUT_DIR"), "/rpc_capnp.rs"));
 }
 
+/// Generated Cap'n Proto bindings for `tunnelrpc.capnp`.
 pub mod tunnelrpc_capnp {
     #![allow(clippy::all)]
     #![allow(unused_imports)]
@@ -37,6 +37,7 @@ pub mod tunnelrpc_capnp {
     include!(concat!(env!("OUT_DIR"), "/tunnelrpc_capnp.rs"));
 }
 
+/// Generated Cap'n Proto bindings for `quic_metadata_protocol.capnp`.
 pub mod quic_metadata_protocol_capnp {
     #![allow(clippy::all)]
     #![allow(unused_imports)]
@@ -57,5 +58,5 @@ pub use quic::{
 pub use rpc::{Incoming, RpcClient, read_incoming, send_exception};
 pub use tunnel::{
     ClientInformation, ConnectionDetails, ConnectionError, ConnectionOptions, ConnectionResponse,
-    RegistrationFailure, TunnelAuth, TunnelClient,
+    RegistrationFailure, TunnelAuthentication, TunnelClient,
 };

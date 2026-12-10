@@ -1,18 +1,23 @@
 //! Async adapters over HTTP/2 request and response streams.
 //!
 //! The edge opens HTTP/2 streams toward libcfd (libcfd is the HTTP/2
-//! server). For websocket, TCP and control-stream traffic the stream body is
+//! server). For WebSocket, TCP, and control-stream traffic the stream body is
 //! a raw bidirectional channel, which these adapters expose through the
-//! `futures_io` traits so the RPC client and pumping code can treat it like
+//! `futures-io` traits so the RPC client and pumping code can treat it like
 //! any byte stream.
 
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_io::{AsyncRead, AsyncWrite};
 use h2::RecvStream;
+use tokio::sync::oneshot;
+
+const MAXIMUM_DRAIN_BYTES: usize = 512 * 1024;
+const DRAIN_READ_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Reads the request body of an HTTP/2 stream.
 ///
@@ -23,6 +28,7 @@ pub(crate) struct ReceiveStreamReader {
     chunk: Option<Bytes>,
     position: usize,
     eof: bool,
+    return_tx: Option<oneshot::Sender<RecvStream>>,
 }
 
 impl ReceiveStreamReader {
@@ -32,14 +38,29 @@ impl ReceiveStreamReader {
             chunk: None,
             position: 0,
             eof: false,
+            return_tx: None,
         }
+    }
+
+    pub(crate) fn with_unread_return(receive: RecvStream) -> (Self, oneshot::Receiver<RecvStream>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            Self {
+                receive: Some(receive),
+                chunk: None,
+                position: 0,
+                eof: false,
+                return_tx: Some(tx),
+            },
+            rx,
+        )
     }
 }
 
 impl AsyncRead for ReceiveStreamReader {
     fn poll_read(
         mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        context: &mut Context<'_>,
         buffer: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         loop {
@@ -48,22 +69,23 @@ impl AsyncRead for ReceiveStreamReader {
             }
             if let Some(chunk) = self.chunk.take() {
                 if self.position < chunk.len() {
-                    let n = std::cmp::min(chunk.len() - self.position, buffer.len());
-                    buffer[..n].copy_from_slice(&chunk[self.position..self.position + n]);
-                    self.position += n;
+                    let bytes_to_copy = std::cmp::min(chunk.len() - self.position, buffer.len());
+                    buffer[..bytes_to_copy]
+                        .copy_from_slice(&chunk[self.position..self.position + bytes_to_copy]);
+                    self.position += bytes_to_copy;
                     if self.position < chunk.len() {
                         self.chunk = Some(chunk);
                     } else {
                         let used = chunk.len();
                         if let Some(receive) = self.receive.as_mut()
-                            && let Err(e) = receive.flow_control().release_capacity(used)
+                            && let Err(error) = receive.flow_control().release_capacity(used)
                         {
-                            return Poll::Ready(Err(io::Error::other(e)));
+                            return Poll::Ready(Err(io::Error::other(error)));
                         }
                         self.chunk = None;
                         self.position = 0;
                     }
-                    return Poll::Ready(Ok(n));
+                    return Poll::Ready(Ok(bytes_to_copy));
                 }
                 self.position = 0;
             }
@@ -71,12 +93,12 @@ impl AsyncRead for ReceiveStreamReader {
                 self.eof = true;
                 return Poll::Ready(Ok(0));
             };
-            match Pin::new(receive).poll_data(cx) {
+            match Pin::new(receive).poll_data(context) {
                 Poll::Ready(Some(Ok(chunk))) => {
                     self.chunk = Some(chunk);
                 }
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(io::Error::other(e)));
+                Poll::Ready(Some(Err(error))) => {
+                    return Poll::Ready(Err(io::Error::other(error)));
                 }
                 Poll::Ready(None) => {
                     self.eof = true;
@@ -96,30 +118,42 @@ impl Drop for ReceiveStreamReader {
             let _ = receive.flow_control().release_capacity(chunk.len());
         }
         if !self.eof
-            && let Some(mut receive) = self.receive.take()
-            && tokio::runtime::Handle::try_current().is_ok()
+            && let Some(return_tx) = self.return_tx.take()
+            && let Some(receive) = self.receive.take()
         {
-            tokio::spawn(async move {
-                let mut drained = 0;
-                const MAX_DRAIN: usize = 512 * 1024;
-                while drained < MAX_DRAIN {
-                    let step = tokio::time::timeout(
-                        std::time::Duration::from_millis(500),
-                        std::future::poll_fn(|cx| Pin::new(&mut receive).poll_data(cx)),
-                    )
-                    .await;
-                    match step {
-                        Ok(Some(Ok(chunk))) => {
-                            let len = chunk.len();
-                            drained += len;
-                            let _ = receive.flow_control().release_capacity(len);
-                        }
-                        _ => break,
-                    }
-                }
-            });
+            let _ = return_tx.send(receive);
         }
     }
+}
+
+/// Drains unread bytes from an HTTP/2 request body within bounded byte and
+/// per-read time limits, releasing flow-control capacity as chunks arrive.
+pub(crate) async fn drain_receive_stream(receive: &mut RecvStream) {
+    let mut drained = 0;
+    while drained < MAXIMUM_DRAIN_BYTES {
+        let step = tokio::time::timeout(
+            DRAIN_READ_TIMEOUT,
+            std::future::poll_fn(|context| Pin::new(&mut *receive).poll_data(context)),
+        )
+        .await;
+        match step {
+            Ok(Some(Ok(chunk))) => {
+                let length = chunk.len();
+                drained += length;
+                let _ = receive.flow_control().release_capacity(length);
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Waits briefly for the handler to drop an unread request stream and drains
+/// its remaining body inside the caller's task.
+pub(crate) async fn drain_unread_body(unread_body: oneshot::Receiver<RecvStream>) {
+    let Ok(Ok(mut receive)) = tokio::time::timeout(DRAIN_READ_TIMEOUT, unread_body).await else {
+        return;
+    };
+    drain_receive_stream(&mut receive).await;
 }
 
 /// Writes to the response body of an HTTP/2 stream with backpressure.
@@ -143,7 +177,7 @@ impl SendStreamWriter {
 impl AsyncWrite for SendStreamWriter {
     fn poll_write(
         mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        context: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
         if self.closed {
@@ -157,7 +191,7 @@ impl AsyncWrite for SendStreamWriter {
         }
         if self.send.capacity() == 0 {
             self.send.reserve_capacity(buffer.len());
-            match Pin::new(&mut self.send).poll_capacity(cx) {
+            match Pin::new(&mut self.send).poll_capacity(context) {
                 Poll::Ready(Some(Ok(_))) => {}
                 Poll::Ready(None) => {
                     return Poll::Ready(Err(io::Error::new(
@@ -165,27 +199,27 @@ impl AsyncWrite for SendStreamWriter {
                         "stream reset by peer",
                     )));
                 }
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(io::Error::other(e)));
+                Poll::Ready(Some(Err(error))) => {
+                    return Poll::Ready(Err(io::Error::other(error)));
                 }
                 Poll::Pending => return Poll::Pending,
             }
         }
-        let n = std::cmp::min(buffer.len(), self.send.capacity());
+        let bytes_to_write = std::cmp::min(buffer.len(), self.send.capacity());
         match self
             .send
-            .send_data(Bytes::copy_from_slice(&buffer[..n]), false)
+            .send_data(Bytes::copy_from_slice(&buffer[..bytes_to_write]), false)
         {
-            Ok(()) => Poll::Ready(Ok(n)),
-            Err(e) => Poll::Ready(Err(io::Error::other(e))),
+            Ok(()) => Poll::Ready(Ok(bytes_to_write)),
+            Err(error) => Poll::Ready(Err(io::Error::other(error))),
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(mut self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.closed {
             self.closed = true;
             let _ = self.send.send_data(Bytes::new(), true);
@@ -213,27 +247,101 @@ impl H2Bidirectional {
 impl AsyncRead for H2Bidirectional {
     fn poll_read(
         self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        context: &mut Context<'_>,
         buffer: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().read).poll_read(cx, buffer)
+        Pin::new(&mut self.get_mut().read).poll_read(context, buffer)
     }
 }
 
 impl AsyncWrite for H2Bidirectional {
     fn poll_write(
         self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        context: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().write).poll_write(cx, buffer)
+        Pin::new(&mut self.get_mut().write).poll_write(context, buffer)
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().write).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().write).poll_flush(context)
     }
 
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().write).poll_close(cx)
+    fn poll_close(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().write).poll_close(context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_reader_returns_stream_and_caller_drains_unread_body() {
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+
+        let server_task = tokio::spawn(async move {
+            let mut server = h2::server::handshake(server_stream).await.unwrap();
+            let Some(Ok((request, mut respond))) = server.accept().await else {
+                panic!("expected incoming HTTP/2 request");
+            };
+            let (_parts, body) = request.into_parts();
+            let (reader, mut unread_body) = ReceiveStreamReader::with_unread_return(body);
+            drop(reader);
+
+            let mut returned = unread_body
+                .try_recv()
+                .expect("drop should return unread stream without spawning a drain task");
+            assert!(
+                !returned.is_end_stream(),
+                "unread request body should not have been drained in Drop"
+            );
+
+            respond
+                .send_response(http::Response::new(()), true)
+                .unwrap();
+
+            let mut drain_task = tokio::spawn(async move {
+                drain_receive_stream(&mut returned).await;
+                assert!(returned.is_end_stream());
+            });
+            tokio::select! {
+                result = &mut drain_task => result.unwrap(),
+                _ = std::future::poll_fn(|context| server.poll_closed(context)) => {
+                    drain_task.await.unwrap();
+                }
+            }
+        });
+
+        let (mut client, client_connection) = h2::client::handshake(client_stream).await.unwrap();
+        let client_driver = tokio::spawn(async move {
+            let _ = client_connection.await;
+        });
+
+        let (response_future, mut send_stream) = client
+            .send_request(
+                http::Request::post("http://example.com/").body(()).unwrap(),
+                false,
+            )
+            .unwrap();
+
+        // Exceed the default 64 KiB stream window so the send completes only
+        // once the server's drain releases flow-control capacity.
+        let mut remaining = Bytes::from(vec![b'x'; 80 * 1024]);
+        while !remaining.is_empty() {
+            send_stream.reserve_capacity(remaining.len());
+            let available = std::future::poll_fn(|context| send_stream.poll_capacity(context))
+                .await
+                .expect("stream capacity channel open")
+                .expect("stream capacity available");
+            let piece = remaining.split_to(remaining.len().min(available));
+            send_stream.send_data(piece, remaining.is_empty()).unwrap();
+        }
+
+        let response = response_future.await.unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        drop(client);
+        server_task.await.unwrap();
+        client_driver.await.unwrap();
     }
 }

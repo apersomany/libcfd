@@ -83,7 +83,10 @@ impl EdgeConnection for QuicConnection {
 }
 
 #[cfg(quic_any)]
-async fn run_quic(connection: Box<QuicConnection>, parameters: EdgeRunParameters) -> ServeAttempt {
+async fn run_quic(
+    mut connection: Box<QuicConnection>,
+    parameters: EdgeRunParameters,
+) -> ServeAttempt {
     let EdgeRunParameters {
         edge,
         tunnel,
@@ -97,35 +100,43 @@ async fn run_quic(connection: Box<QuicConnection>, parameters: EdgeRunParameters
     } = parameters;
     // cloudflared sends the edge address as the QUIC `originLocalIp`.
     let registration_options = RegistrationOptions {
-        origin_local_ip: control::peer_ip_bytes(&edge),
+        origin_local_ip: control::socket_ip_bytes(&edge),
         number_previous_attempts: attempt.min(u8::MAX as u32) as u8,
         ..Default::default()
     };
     let registration = tokio::select! {
-        _ = shutdown.notified() => return ServeAttempt { result: Ok(()), registered_at: None, quic_timed_out: false },
+        _ = shutdown.notified() => None,
         result = tokio::time::timeout(
-        control::RPC_TIMEOUT,
-        control::register(
-            &connection,
-            &tunnel,
-            &registration_options,
-            &configuration_json,
-        ),
-        ) => result,
+            control::RPC_TIMEOUT,
+            control::register(
+                &connection,
+                &tunnel,
+                &registration_options,
+                &configuration_json,
+            ),
+        ) => Some(result),
     };
-    let (_details, client) = match registration {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => return ServeAttempt::failed(e),
+    let Some(registration) = registration else {
+        connection.close_and_wait(grace_period).await;
+        return ServeAttempt {
+            result: Ok(()),
+            registered_at: None,
+            quic_timed_out: false,
+        };
+    };
+    let (details, client) = match registration {
+        Ok(Ok(registered)) => registered,
+        Ok(Err(error)) => return ServeAttempt::failed(error),
         Err(_) => return ServeAttempt::failed(Error::quic("registration timed out")),
     };
     tracing::info!(
-        tunnel_is_remotely_managed = _details.tunnel_is_remotely_managed,
-        location = %_details.location_name,
+        tunnel_is_remotely_managed = details.tunnel_is_remotely_managed,
+        location = %details.location_name,
         "registered with the edge"
     );
     let registered_at = Some(std::time::Instant::now());
-    if let Some(ref cb) = on_connected {
-        cb();
+    if let Some(ref on_connected) = on_connected {
+        on_connected();
     }
 
     let connection = Arc::new(*connection);
@@ -166,7 +177,7 @@ async fn run_quic(connection: Box<QuicConnection>, parameters: EdgeRunParameters
         None => Ok(()),
         Some(Ok(())) if shutdown.is_fired() => Ok(()),
         Some(Ok(())) => Err(Error::quic("serve loop ended unexpectedly")),
-        Some(Err(e)) => Err(e),
+        Some(Err(error)) => Err(error),
     };
     ServeAttempt {
         result,
@@ -223,8 +234,8 @@ async fn run_h2(connection: Box<H2EdgeConnection>, parameters: EdgeRunParameters
         biased;
         _ = registered_wait.notified() => {
             registered_at = Some(std::time::Instant::now());
-            if let Some(ref cb) = on_connected {
-                cb();
+            if let Some(ref on_connected) = on_connected {
+                on_connected();
             }
             serving.await
         }
@@ -233,7 +244,7 @@ async fn run_h2(connection: Box<H2EdgeConnection>, parameters: EdgeRunParameters
     let result = match serve_result {
         Ok(()) if shutdown.is_fired() => Ok(()),
         Ok(()) => Err(Error::h2("edge closed the connection")),
-        Err(e) => Err(e),
+        Err(error) => Err(error),
     };
     ServeAttempt {
         result,

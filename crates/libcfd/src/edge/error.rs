@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Errors from edge discovery, connections, registration, and serving.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// Edge discovery (DNS SRV or fallback resolution) failed.
     #[error("edge discovery failed: {0}")]
@@ -33,25 +34,4 @@ pub enum Error {
     /// An underlying I/O operation failed.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-}
-
-#[cfg(feature = "quic-edge-quiche")]
-impl From<boring::error::ErrorStack> for Error {
-    fn from(error: boring::error::ErrorStack) -> Self {
-        Self::Tls(error.to_string())
-    }
-}
-
-#[cfg(feature = "quic-edge-quiche")]
-impl From<quiche::Error> for Error {
-    fn from(error: quiche::Error) -> Self {
-        Self::Quic(error.to_string())
-    }
-}
-
-#[cfg(h2_any)]
-impl From<h2::Error> for Error {
-    fn from(error: h2::Error) -> Self {
-        Self::H2(error.to_string())
-    }
 }

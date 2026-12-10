@@ -1,16 +1,14 @@
 //! Origin handlers used by the live tests.
-//!
-//! The HTTP handler echoes the request path with a label; the websocket and
-//! TCP handlers echo raw bytes through an in-process duplex stream.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use libcfd::{
-    Body, HttpOrigin, HttpResponder, Request, Response, Stream, StreamOrigin, TcpResponder,
-    WebSocketConnection, WebSocketResponder, websocket_accept,
-};
+use libcfd::{Body, HttpOrigin, HttpResponder, Request, Response};
+#[cfg(quic_quinn)]
+use libcfd::{Stream, StreamOrigin, WebSocketConnection, WebSocketResponder, websocket_accept};
+#[cfg(quic_quinn)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(quic_quinn)]
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
 /// Responds with `{label}:{request path}` and counts invocations.
@@ -21,7 +19,6 @@ pub struct PathEchoOrigin {
 }
 
 impl PathEchoOrigin {
-    /// Creates the handler with the given response label.
     pub fn new(label: &'static str) -> Self {
         Self {
             label,
@@ -29,7 +26,6 @@ impl PathEchoOrigin {
         }
     }
 
-    /// How many requests the handler has served.
     pub fn served(&self) -> usize {
         self.served.load(Ordering::SeqCst)
     }
@@ -47,17 +43,20 @@ impl HttpOrigin for PathEchoOrigin {
     }
 }
 
-/// Echoes raw bytes through an in-process duplex: `app_end` loops the bytes
-/// back into the returned stream, which the transport pumps with the edge.
+#[cfg(quic_quinn)]
 fn echo_stream() -> Stream {
-    let (mut app_end, libcfd_end) = tokio::io::duplex(64 * 1024);
+    let (mut application_end, libcfd_end) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         let mut buffer = [0u8; 8192];
         loop {
-            match app_end.read(&mut buffer).await {
+            match application_end.read(&mut buffer).await {
                 Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if app_end.write_all(&buffer[..n]).await.is_err() {
+                Ok(bytes_read) => {
+                    if application_end
+                        .write_all(&buffer[..bytes_read])
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -67,11 +66,13 @@ fn echo_stream() -> Stream {
     Stream::from_io(libcfd_end.compat())
 }
 
-/// Answers websocket upgrades with the RFC 6455 handshake and echoes the
+/// Answers WebSocket upgrades with the RFC 6455 handshake and echoes the
 /// raw frame bytes back.
+#[cfg(quic_quinn)]
 #[derive(Clone)]
 pub struct WebSocketEchoOrigin;
 
+#[cfg(quic_quinn)]
 impl StreamOrigin<WebSocketResponder> for WebSocketEchoOrigin {
     fn connect(&self, request: Request, respond: WebSocketResponder) {
         let origin = echo_stream();
@@ -79,10 +80,10 @@ impl StreamOrigin<WebSocketResponder> for WebSocketEchoOrigin {
         let key = request
             .headers
             .get("sec-websocket-key")
-            .and_then(|v| v.to_str().ok())
+            .and_then(|value| value.to_str().ok())
             .unwrap_or("");
         headers.insert(
-            "Sec-WebSocket-Accept",
+            http::header::SEC_WEBSOCKET_ACCEPT,
             websocket_accept(key).parse().expect("valid header value"),
         );
         respond.upgrade(WebSocketConnection {
@@ -93,16 +94,5 @@ impl StreamOrigin<WebSocketResponder> for WebSocketEchoOrigin {
             ),
             origin,
         });
-    }
-}
-
-/// Answers raw TCP streams with an in-process echo.
-#[derive(Clone)]
-pub struct TcpEchoOrigin;
-
-impl StreamOrigin<TcpResponder> for TcpEchoOrigin {
-    fn connect(&self, _request: Request, respond: TcpResponder) {
-        let origin = echo_stream();
-        respond.stream(origin);
     }
 }

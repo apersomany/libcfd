@@ -18,12 +18,12 @@ libcfd connects to the Cloudflare edge and serves tunnel traffic through handler
 
 ```toml
 [dependencies]
-libcfd = "0.3"
+libcfd = "0.4"
 http = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 ```
 
-libcfd runs on [Tokio](https://tokio.rs). Your application must provide a Tokio runtime with I/O and time enabled. Request and response types come from the [`http`](https://crates.io/crates/http) crate.
+libcfd's API exposes no runtime types, but its networking runs on [Tokio](https://tokio.rs): call it from inside a Tokio runtime with I/O and time enabled. Request and response types come from the [`http`](https://crates.io/crates/http) crate.
 
 ## Quick start
 
@@ -74,13 +74,13 @@ EdgeConnector::new(EdgeOptions::default())
 
 More complete programs are in [`crates/libcfd/examples`](crates/libcfd/examples):
 
-| Example | Description |
+| Example | What it shows |
 |---|---|
-| `quick_tunnel` | Quick tunnel over QUIC |
-| `h2_tunnel` | Quick tunnel over HTTP/2 |
-| `origin_ws_tcp` | WebSocket and TCP echo origins |
-| `axum_tunnel` | Serve an axum `Router` (requires `axum-origin`) |
-| `named_tunnel` | Named tunnel from a credentials file or token |
+| `quick_tunnel` | The smallest program: an HTTP handler on a temporary URL |
+| `named_tunnel` | A named tunnel from a credentials file or connector token, with transport choice |
+| `websocket_echo` | A WebSocket origin backed by a WebSocket library |
+| `tcp_forward` | Forwarding a named tunnel's TCP traffic to a local service |
+| `axum_router` | Serving an axum `Router` (needs the `axum-origin` feature) |
 
 ```sh
 cargo run -p libcfd --example quick_tunnel
@@ -101,7 +101,7 @@ impl HttpOrigin for MyOrigin {
 }
 ```
 
-If a responder is dropped without sending anything, the request fails with an error. The `AxumOrigin` adapter already does this scheduling for you, but it supports HTTP only, not WebSocket or TCP.
+If a responder is dropped without sending anything, the request fails with an error. `AxumOrigin` does the spawning for you, for HTTP only. Tasks it or you spawn belong to your application, so stopping the tunnel does not cancel them.
 
 ## Feature flags
 
@@ -109,22 +109,32 @@ If a responder is dropped without sending anything, the request fails with an er
 |---|:---:|---|
 | `quick-tunnel` | ✓ | Quick tunnels via trycloudflare.com |
 | `named-tunnel` | ✓ | Named tunnels from credentials files or connector tokens |
-| `quic-edge` | ✓ | QUIC transport using quinn (pure Rust) |
+| `quic-edge` | ✓ | QUIC transport; enables `quic-edge-quinn` |
+| `quic-edge-quinn` | ✓ | QUIC using quinn and rustls (pure Rust) |
 | `h2-edge` | ✓ | HTTP/2 transport |
 | `quic-edge-quiche` | | QUIC transport using quiche (BoringSSL); replaces quinn when enabled |
-| `axum-origin` | | `AxumOrigin` adapter for axum routers |
+| `axum-origin` | | `AxumOrigin` adapter for axum routers (HTTP only) |
 
 Automatic QUIC-to-HTTP/2 fallback (`Transport::Auto`) requires both transports. The quiche backend needs cmake and libclang to build BoringSSL.
 
 ## Shutdown
 
-The run futures take a shutdown future. When it resolves, libcfd unregisters from the edge, drains in-flight requests within `grace_period`, and closes its connections. Dropping the run future instead closes connections immediately without draining. Tasks you spawned for origin work are not cancelled.
+Each run function takes a shutdown future. When it resolves, libcfd asks the edge to unregister the connection and keeps serving until the edge confirms, because the edge routes requests to the connection until then. It then waits for in-flight requests to finish and closes the connection. `grace_period` limits each of these steps, not the shutdown as a whole.
+
+Dropping the run future instead closes the connection and stops libcfd's own tasks at once, without unregistering or waiting for requests. Tasks you spawned for origin work keep running either way.
 
 ## Security
 
-- `Debug` output of tunnel credentials redacts secrets. Serialized credentials and raw fields still contain them, so keep them out of logs.
-- libcfd emits diagnostics through [`tracing`](https://crates.io/crates/tracing) and never installs a global subscriber.
-- Edge connections trust the system CA bundle (on Linux and other Unix-like systems), the bundled Cloudflare origin roots, and an optional extra CA from `EdgeOptions::ca_cert_pem`. Quick-tunnel creation uses the bundled `webpki-roots`.
+Tunnel credentials redact their secrets in `Debug` output. Serialized credentials and the raw fields still contain them, so keep those out of logs. libcfd logs through [`tracing`](https://crates.io/crates/tracing) and never installs a global subscriber.
+
+Edge connections trust:
+
+- the system CA bundle, on Unix-like systems
+- the Cloudflare origin root certificates bundled with libcfd
+- the Mozilla roots from `webpki-roots`, except with the quiche backend
+- any extra CA you pass in `EdgeOptions::ca_certificate_pem`
+
+Creating a quick tunnel trusts only the `webpki-roots` certificates.
 
 ## Crates
 

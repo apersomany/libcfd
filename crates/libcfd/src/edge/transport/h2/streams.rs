@@ -18,7 +18,7 @@ use super::H2Shared;
 use super::StreamType;
 use super::classify;
 use super::headers::{INTERNAL_UPGRADE_HEADER, encode_response_headers};
-use super::stream::{ReceiveStreamReader, SendStreamWriter};
+use super::stream::{ReceiveStreamReader, SendStreamWriter, drain_unread_body};
 use super::websocket_accept;
 
 pub(crate) async fn handle_stream(
@@ -43,19 +43,16 @@ async fn handle_h2_http(
     let (parts, body) = request.into_parts();
     let mut headers = parts.headers;
     headers.remove(INTERNAL_UPGRADE_HEADER);
-    let request = Request::new(
-        parts.method,
-        parts.uri,
-        headers,
-        Body::from_reader(ReceiveStreamReader::new(body)),
-    );
+    let (reader, unread_body) = ReceiveStreamReader::with_unread_return(body);
+    let request = Request::new(parts.method, parts.uri, headers, Body::from_reader(reader));
     let (responder, receiver) = HttpResponder::channel();
     shared.origin.http.handle(request, responder);
-    let response = match wait_outcome(receiver).await {
-        Ok(response) => response,
-        Err(message) => return write_h2_error(respond, &message).await,
-    };
-    write_h2_response(respond, response).await
+    match wait_outcome(receiver).await {
+        Ok(response) => write_h2_response(respond, response).await?,
+        Err(message) => write_h2_error(respond, &message).await?,
+    }
+    drain_unread_body(unread_body).await;
+    Ok(())
 }
 
 async fn handle_h2_websocket(
@@ -82,7 +79,8 @@ async fn handle_h2_websocket(
         ReceiveStreamReader::new(body),
         SendStreamWriter::new(send),
     )
-    .await
+    .await;
+    Ok(())
 }
 
 async fn handle_h2_tcp(
@@ -102,29 +100,30 @@ async fn handle_h2_tcp(
         Ok(origin_stream) => origin_stream,
         Err(message) => return write_h2_error(respond, &message).await,
     };
-    let mut ack_headers = http::HeaderMap::new();
+    let mut acknowledgement_headers = http::HeaderMap::new();
     if let Some(key) = parts.headers.get("sec-websocket-key")
         && let Ok(key) = key.to_str()
     {
-        ack_headers.insert("connection", "Upgrade".parse().unwrap());
-        ack_headers.insert("upgrade", "websocket".parse().unwrap());
-        ack_headers.insert(
+        acknowledgement_headers.insert("connection", "Upgrade".parse().unwrap());
+        acknowledgement_headers.insert("upgrade", "websocket".parse().unwrap());
+        acknowledgement_headers.insert(
             "sec-websocket-accept",
             websocket_accept(key).parse().unwrap(),
         );
     }
-    let ack = Response::new(
+    let acknowledgement = Response::new(
         http::StatusCode::SWITCHING_PROTOCOLS,
-        ack_headers,
+        acknowledgement_headers,
         Body::empty(),
     );
-    let send = write_h2_headers(&mut respond, &ack)?;
+    let send = write_h2_headers(&mut respond, &acknowledgement)?;
     pump(
         origin_stream,
         ReceiveStreamReader::new(body),
         SendStreamWriter::new(send),
     )
-    .await
+    .await;
+    Ok(())
 }
 
 async fn handle_h2_configuration(
@@ -145,23 +144,25 @@ async fn handle_h2_configuration(
     let parsed = serde_json::from_slice::<ConfigurationUpdateBody>(&data);
     let response = match parsed {
         Ok(body) => {
-            let configuration =
-                serde_json::to_vec(&body.configuration).map_err(|e| Error::h2(e.to_string()))?;
+            let configuration = serde_json::to_vec(&body.configuration)
+                .map_err(|error| Error::h2(error.to_string()))?;
             shared
                 .configuration_handler
                 .update_configuration(body.version, &configuration)
         }
-        Err(e) => libcfd_rpc::UpdateConfigurationResponse {
+        Err(error) => libcfd_rpc::UpdateConfigurationResponse {
             latest_applied_version: -1,
-            error: format!("config update body is not valid JSON: {e}"),
+            error: format!("config update body is not valid JSON: {error}"),
         },
     };
     let reply = serde_json::to_string(&serde_json::json!({
         "latestAppliedVersion": response.latest_applied_version,
         "err": response.error,
     }))
-    .map_err(|e| Error::h2(e.to_string()))?;
-    let send = respond.send_response(http::Response::new(()), false)?;
+    .map_err(|error| Error::h2(error.to_string()))?;
+    let send = respond
+        .send_response(http::Response::new(()), false)
+        .map_err(|error| Error::h2(error.to_string()))?;
     let mut writer = SendStreamWriter::new(send);
     writer.write_all(reply.as_bytes()).await?;
     writer.close().await?;
@@ -177,7 +178,9 @@ async fn write_h2_response(mut respond: SendResponse<Bytes>, response: Response)
             .body(())
             .unwrap();
         *http_response.headers_mut() = encode_response_headers(&empty);
-        respond.send_response(http_response, true)?;
+        respond
+            .send_response(http_response, true)
+            .map_err(|error| Error::h2(error.to_string()))?;
         return Ok(());
     }
     let send = write_h2_headers(&mut respond, &response)?;
@@ -188,8 +191,8 @@ async fn write_h2_response(mut respond: SendResponse<Bytes>, response: Response)
     Ok(())
 }
 
-/// Writes the response headers for a streaming exchange (websocket, TCP,
-/// control) and returns the write side of the stream.
+/// Sends HTTP/2 response headers with end-of-stream unset and returns the body
+/// send stream.
 fn write_h2_headers(
     respond: &mut SendResponse<Bytes>,
     response: &Response,
@@ -201,7 +204,7 @@ fn write_h2_headers(
     *http_response.headers_mut() = encode_response_headers(response);
     respond
         .send_response(http_response, false)
-        .map_err(|e| Error::h2(format!("failed to send response headers: {e}")))
+        .map_err(|error| Error::h2(format!("failed to send response headers: {error}")))
 }
 
 async fn write_h2_error(respond: SendResponse<Bytes>, message: &str) -> Result<()> {
@@ -237,7 +240,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remaps_switching_protocols() {
+    fn h2_status_remapper_maps_switching_protocols_to_ok() {
         assert_eq!(
             remap_status(http::StatusCode::SWITCHING_PROTOCOLS),
             http::StatusCode::OK

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use libcfd_rpc::AsyncStream;
 use libcfd_rpc::tunnel::{
-    ClientInformation, ConnectionOptions, ConnectionResponse, TunnelAuth, TunnelClient,
+    ClientInformation, ConnectionOptions, ConnectionResponse, TunnelAuthentication, TunnelClient,
 };
 
 #[cfg(quic_any)]
@@ -41,7 +41,10 @@ pub(crate) struct RegistrationOptions {
 impl Default for RegistrationOptions {
     fn default() -> Self {
         Self {
-            features: DEFAULT_FEATURES.iter().map(|f| (*f).to_string()).collect(),
+            features: DEFAULT_FEATURES
+                .iter()
+                .map(|feature| (*feature).to_string())
+                .collect(),
             number_previous_attempts: 0,
             origin_local_ip: Vec::new(),
         }
@@ -55,7 +58,7 @@ fn build_connection_options(options: &RegistrationOptions) -> ConnectionOptions 
             client_identifier: connector_client_identifier().to_vec(),
             features: options.features.clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            arch: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+            architecture: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
         },
         origin_local_ip: options.origin_local_ip.clone(),
         replace_existing: false,
@@ -73,9 +76,9 @@ fn connector_client_identifier() -> &'static [u8; 16] {
     })
 }
 
-/// The local socket IP as 4 or 16 bytes, sent as the registration
-/// `originLocalIp` (cloudflared does the same).
-pub(crate) fn peer_ip_bytes(address: &std::net::SocketAddr) -> Vec<u8> {
+/// Returns the raw 4-byte IPv4 or 16-byte IPv6 address sent as `originLocalIp`
+/// (cloudflared uses the local address for HTTP/2 and the edge address for QUIC).
+pub(crate) fn socket_ip_bytes(address: &std::net::SocketAddr) -> Vec<u8> {
     match address.ip() {
         std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
         std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
@@ -114,31 +117,31 @@ pub(crate) async fn register_on_stream<S: AsyncStream + Unpin>(
     client.bootstrap().await?;
 
     let tunnel_identifier = tunnel.tunnel_identifier_bytes()?;
-    let auth = TunnelAuth {
+    let authentication = TunnelAuthentication {
         account_tag: tunnel.account_tag().to_string(),
         tunnel_secret: tunnel.tunnel_secret().to_vec(),
     };
     let options = build_connection_options(options);
     let response = client
-        .register_connection(auth, &tunnel_identifier, 0, &options)
+        .register_connection(authentication, &tunnel_identifier, 0, &options)
         .await?;
 
     let details = match response {
         ConnectionResponse::Details(details) => details,
-        ConnectionResponse::Error(e) => {
-            if e.cause == DUPLICATE_CONNECTION_CAUSE {
+        ConnectionResponse::Error(error) => {
+            if error.cause == DUPLICATE_CONNECTION_CAUSE {
                 let _ = client.close().await;
-                return Err(Error::duplicate_connection(e.cause));
+                return Err(Error::duplicate_connection(error.cause));
             }
             let _ = client.close().await;
-            return Err(Error::registration(e.into()));
+            return Err(Error::registration(error.into()));
         }
     };
 
     if !details.tunnel_is_remotely_managed
-        && let Err(e) = client.update_local_configuration(configuration_json).await
+        && let Err(error) = client.update_local_configuration(configuration_json).await
     {
-        tracing::debug!("unable to push local configuration: {e}");
+        tracing::debug!("unable to push local configuration: {error}");
     }
 
     Ok((details, client))
@@ -154,7 +157,7 @@ pub(crate) async fn unregister<S: AsyncStream + Unpin>(
         let mut client = client;
         match client.unregister_connection().await {
             Ok(()) => {}
-            Err(e) => tracing::debug!("unregister failed: {e}"),
+            Err(error) => tracing::debug!("unregister failed: {error}"),
         }
         let rpc = client.into_inner();
         let _ = rpc.close().await;

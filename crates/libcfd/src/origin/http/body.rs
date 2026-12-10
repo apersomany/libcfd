@@ -5,20 +5,20 @@ use std::task::{Context, Poll};
 
 use futures_util::io::{self, AsyncRead};
 
-/// An incoming HTTP request from the edge.
+/// Incoming HTTP request from the edge.
 #[derive(Debug)]
 pub struct Request {
-    /// The request method.
+    /// HTTP method sent by the edge.
     pub method: http::Method,
-    /// The request target.
+    /// Request target URI as received from the edge.
     pub uri: http::Uri,
-    /// The request headers.
+    /// Request headers forwarded from the edge (internal tunnel headers are stripped).
     pub headers: http::HeaderMap,
-    /// The request body, streamed incrementally from the edge as it
-    /// arrives. Nothing is pre-buffered: readers pull bytes as the edge
-    /// sends them, and a handler may respond before the body is fully
-    /// consumed. Both QUIC and HTTP/2 attempt a bounded drain of unread bytes after sending
-    /// the response to release flow-control credit.
+    /// Request body streamed incrementally from the edge without pre-buffering.
+    ///
+    /// Handlers may respond before consuming the full body; both QUIC and
+    /// HTTP/2 attempt a bounded drain of unread bytes after sending the
+    /// response to release flow-control credit.
     pub body: Body,
 }
 
@@ -36,7 +36,7 @@ impl Request {
     /// Builds the TCP-proxy request the transports hand to a
     /// [`StreamOrigin<TcpResponder>`](crate::StreamOrigin):
     /// the destination host rides in the URI (`http://<host>[:port]`).
-    #[cfg(edge_conn)]
+    #[cfg(edge_connection)]
     pub(crate) fn tcp(host: &str) -> Self {
         let uri = http::Uri::try_from(format!("http://{host}")).unwrap_or_default();
         Self::new(
@@ -48,14 +48,14 @@ impl Request {
     }
 }
 
-/// An HTTP response to send back to the edge.
+/// HTTP response to send back to the edge.
 #[derive(Debug)]
 pub struct Response {
-    /// The response status.
+    /// HTTP status code sent back to the edge.
     pub status: http::StatusCode,
-    /// The response headers.
+    /// Response headers forwarded to the client.
     pub headers: http::HeaderMap,
-    /// The response body.
+    /// Response body streamed back to the edge.
     pub body: Body,
 }
 
@@ -70,10 +70,9 @@ impl Response {
     }
 }
 
-/// A streaming byte body.
+/// Streaming byte body backed by owned bytes or an on-demand reader.
 ///
-/// Backed either by bytes owned in memory or by a reader that produces
-/// chunks on demand. `Body` implements `futures_util::io::AsyncRead`.
+/// Implements `futures_io::AsyncRead`.
 pub struct Body {
     inner: BodyInner,
     size_hint: Option<u64>,
@@ -127,23 +126,35 @@ impl Body {
 impl AsyncRead for Body {
     fn poll_read(
         mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        context: &mut Context<'_>,
         buffer: &mut [u8],
     ) -> Poll<std::io::Result<usize>> {
         match &mut self.inner {
             BodyInner::Empty => Poll::Ready(Ok(0)),
             BodyInner::Bytes(cursor) => {
-                futures_util::io::AsyncRead::poll_read(Pin::new(&mut *cursor), cx, buffer)
+                futures_util::io::AsyncRead::poll_read(Pin::new(&mut *cursor), context, buffer)
             }
-            BodyInner::Reader(reader) => reader.as_mut().poll_read(cx, buffer),
+            BodyInner::Reader(reader) => reader.as_mut().poll_read(context, buffer),
         }
     }
 }
 
 impl std::fmt::Debug for Body {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Body")
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Body")
             .field("size_hint", &self.size_hint)
             .finish()
+    }
+}
+
+#[cfg(all(test, edge_connection))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcp_request_sets_destination_uri() {
+        let request = Request::tcp("10.0.0.1:8080");
+        assert_eq!(request.uri.to_string(), "http://10.0.0.1:8080/");
     }
 }

@@ -9,18 +9,22 @@ use std::sync::Arc;
 use http::header::HeaderName;
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 use crate::error::{Error, Result};
+use crate::socket::{self, ConfigureSocket, SocketPurpose};
 
-/// Sends a POST request with an empty body and returns the response body.
+const MAXIMUM_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Sends a POST request with an empty body and returns the HTTP status code
+/// and decoded response body.
 pub(crate) async fn post_empty(
     url: &str,
     headers: &[(HeaderName, String)],
     timeout: std::time::Duration,
+    configure_socket: Option<&ConfigureSocket>,
 ) -> Result<(u16, Vec<u8>)> {
     let uri = http::Uri::try_from(url)
-        .map_err(|e| Error::quick_tunnel_response(format!("invalid api url: {e}")))?;
+        .map_err(|error| Error::quick_tunnel_response(format!("invalid api url: {error}")))?;
     let scheme = uri.scheme_str().unwrap_or("https");
     if scheme != "https" {
         return Err(Error::quick_tunnel_response(format!(
@@ -36,31 +40,18 @@ pub(crate) async fn post_empty(
     } else {
         uri.path()
     };
-    let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+    let query = uri
+        .query()
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
 
     let server_name = ServerName::try_from(host.to_string())
-        .map_err(|e| Error::quick_tunnel_response(format!("invalid host: {e}")))?;
+        .map_err(|error| Error::quick_tunnel_response(format!("invalid host: {error}")))?;
 
     let configuration = rustls::ClientConfig::builder()
         .with_root_certificates(root_store())
         .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(configuration));
-
-    let address = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(Error::quick_tunnel_request)?
-        .next()
-        .ok_or_else(|| Error::quick_tunnel_response(format!("could not resolve {host}:{port}")))?;
-
-    let tcp = tokio::time::timeout(timeout, TcpStream::connect(address))
-        .await
-        .map_err(|_| Error::quick_tunnel_api("connection timed out"))?
-        .map_err(Error::quick_tunnel_request)?;
-
-    let mut stream = tokio::time::timeout(timeout, connector.connect(server_name, tcp))
-        .await
-        .map_err(|_| Error::quick_tunnel_api("tls handshake timed out"))?
-        .map_err(|e| Error::quick_tunnel_request(io::Error::other(e)))?;
 
     let mut request = format!(
         "POST {path}{query} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n"
@@ -70,20 +61,47 @@ pub(crate) async fn post_empty(
     }
     request.push_str("\r\n");
 
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(Error::quick_tunnel_request)?;
-    stream.flush().await.map_err(Error::quick_tunnel_request)?;
+    let buffer = tokio::time::timeout(timeout, async {
+        let address = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(Error::quick_tunnel_request)?
+            .next()
+            .ok_or_else(|| {
+                Error::quick_tunnel_response(format!("could not resolve {host}:{port}"))
+            })?;
 
-    let mut buffer = Vec::new();
-    tokio::time::timeout(timeout, stream.read_to_end(&mut buffer))
-        .await
-        .map_err(|_| Error::quick_tunnel_api("response timed out"))?
-        .map_err(Error::quick_tunnel_request)?;
+        let tcp = socket::connect_tcp(address, SocketPurpose::QuickTunnelApi, configure_socket)
+            .await
+            .map_err(Error::quick_tunnel_request)?;
 
-    let (status, _headers, body) = parse_http_response(&buffer)?;
-    Ok((status, body))
+        let mut stream = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|error| Error::quick_tunnel_request(io::Error::other(error)))?;
+
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(Error::quick_tunnel_request)?;
+        stream.flush().await.map_err(Error::quick_tunnel_request)?;
+
+        let mut buffer = Vec::new();
+        let mut limited = stream.take((MAXIMUM_RESPONSE_BYTES + 1) as u64);
+        limited
+            .read_to_end(&mut buffer)
+            .await
+            .map_err(Error::quick_tunnel_request)?;
+        if buffer.len() > MAXIMUM_RESPONSE_BYTES {
+            return Err(Error::quick_tunnel_response(
+                "response exceeded 1 MiB limit",
+            ));
+        }
+        Ok(buffer)
+    })
+    .await
+    .map_err(|_| Error::quick_tunnel_api("quick tunnel api request timed out"))??;
+
+    parse_http_response(&buffer)
 }
 
 fn root_store() -> rustls::RootCertStore {
@@ -94,13 +112,11 @@ fn root_store() -> rustls::RootCertStore {
     store
 }
 
-/// Parses a minimal HTTP/1.1 response (status line, headers, body).
-type HttpResponse = (u16, Vec<(String, String)>, Vec<u8>);
-
-fn parse_http_response(bytes: &[u8]) -> Result<HttpResponse> {
+/// Parses a minimal HTTP/1.1 response into its status code and decoded body.
+fn parse_http_response(bytes: &[u8]) -> Result<(u16, Vec<u8>)> {
     let header_end = bytes
         .windows(4)
-        .position(|w| w == b"\r\n\r\n")
+        .position(|window| window == b"\r\n\r\n")
         .ok_or_else(|| Error::quick_tunnel_response("missing response headers"))?;
     let head = std::str::from_utf8(&bytes[..header_end])
         .map_err(|_| Error::quick_tunnel_response("response headers not utf-8"))?;
@@ -115,24 +131,86 @@ fn parse_http_response(bytes: &[u8]) -> Result<HttpResponse> {
         .parse()
         .map_err(|_| Error::quick_tunnel_response("malformed status code"))?;
 
-    let mut headers = Vec::new();
     let mut content_length = None;
+    let mut chunked = false;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
-        headers.push((name.trim().to_string(), value.trim().to_string()));
-        if name.eq_ignore_ascii_case("content-length") {
-            content_length = value.trim().parse::<usize>().ok();
+        let trimmed_name = name.trim();
+        let trimmed_value = value.trim();
+        if trimmed_name.eq_ignore_ascii_case("content-length") {
+            let parsed = trimmed_value
+                .parse::<usize>()
+                .map_err(|_| Error::quick_tunnel_response("malformed content-length"))?;
+            content_length = Some(parsed);
+        } else if trimmed_name.eq_ignore_ascii_case("transfer-encoding")
+            && trimmed_value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+        {
+            chunked = true;
         }
     }
 
-    let body = &bytes[header_end + 4..];
-    let body = match content_length {
-        Some(length) if length <= body.len() => body[..length].to_vec(),
-        _ => body.to_vec(),
+    let raw_body = &bytes[header_end + 4..];
+    let body = if chunked {
+        decode_chunked(raw_body)?
+    } else if let Some(length) = content_length {
+        if raw_body.len() < length {
+            return Err(Error::quick_tunnel_response("truncated response body"));
+        }
+        raw_body[..length].to_vec()
+    } else {
+        raw_body.to_vec()
     };
-    Ok((status, headers, body))
+    Ok((status, body))
+}
+
+fn decode_chunked(mut remaining: &[u8]) -> Result<Vec<u8>> {
+    let mut decoded = Vec::new();
+    loop {
+        let Some(line_end) = find_crlf(remaining) else {
+            return Err(Error::quick_tunnel_response("malformed chunk header"));
+        };
+        let size_line = std::str::from_utf8(&remaining[..line_end])
+            .map_err(|_| Error::quick_tunnel_response("chunk size is not utf-8"))?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() {
+            return Err(Error::quick_tunnel_response("empty chunk size"));
+        }
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| Error::quick_tunnel_response("invalid chunk size"))?;
+        remaining = &remaining[line_end + 2..];
+        if chunk_size == 0 {
+            loop {
+                let Some(trailer_end) = find_crlf(remaining) else {
+                    return Err(Error::quick_tunnel_response(
+                        "unterminated chunked response",
+                    ));
+                };
+                remaining = &remaining[trailer_end + 2..];
+                if trailer_end == 0 {
+                    return Ok(decoded);
+                }
+            }
+        }
+        let needed = chunk_size
+            .checked_add(2)
+            .ok_or_else(|| Error::quick_tunnel_response("chunk size overflow"))?;
+        if remaining.len() < needed {
+            return Err(Error::quick_tunnel_response("truncated chunk data"));
+        }
+        if &remaining[chunk_size..needed] != b"\r\n" {
+            return Err(Error::quick_tunnel_response("missing chunk terminator"));
+        }
+        decoded.extend_from_slice(&remaining[..chunk_size]);
+        remaining = &remaining[needed..];
+    }
+}
+
+fn find_crlf(bytes: &[u8]) -> Option<usize> {
+    bytes.windows(2).position(|window| window == b"\r\n")
 }
 
 #[cfg(test)]
@@ -140,41 +218,73 @@ mod tests {
     use super::parse_http_response;
 
     #[test]
-    fn parses_http_response_with_content_length() {
+    fn http_response_parses_content_length_body() {
         let bytes =
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\nhello";
-        let (status, headers, body) = parse_http_response(bytes).unwrap();
+        let (status, body) = parse_http_response(bytes).unwrap();
         assert_eq!(status, 200);
-        assert_eq!(
-            headers[0],
-            ("Content-Type".to_string(), "application/json".to_string())
-        );
         assert_eq!(body, b"hello");
     }
 
     #[test]
-    fn parses_http_response_without_content_length() {
+    fn http_response_parses_eof_delimited_body() {
         let bytes = b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\nboom";
-        let (status, _headers, body) = parse_http_response(bytes).unwrap();
+        let (status, body) = parse_http_response(bytes).unwrap();
         assert_eq!(status, 500);
         assert_eq!(body, b"boom");
     }
 
     #[test]
-    fn rejects_truncated_http_response() {
-        // No header terminator at all.
+    fn http_response_decodes_chunked_body_and_rejects_malformed_chunks() {
+        let bytes = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n";
+        let (status, body) = parse_http_response(bytes).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"hello world");
+
+        assert!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel")
+                .is_err()
+        );
+        assert!(
+            parse_http_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_http_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_http_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn http_response_rejects_truncated_content_length_body() {
+        let bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort";
+        assert!(parse_http_response(bytes).is_err());
+    }
+
+    #[test]
+    fn http_response_rejects_missing_header_terminator() {
         assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nX: y").is_err());
         assert!(parse_http_response(b"").is_err());
     }
 
     #[test]
-    fn rejects_malformed_status_line() {
+    fn http_response_rejects_malformed_status_line() {
         assert!(parse_http_response(b"garbage\r\n\r\n").is_err());
         assert!(parse_http_response(b"HTTP/1.1 OK\r\n\r\n").is_err());
     }
 
     #[test]
-    fn rejects_non_utf8_headers() {
+    fn http_response_rejects_non_utf8_headers() {
         assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nX: \xff\xfe\r\n\r\n").is_err());
     }
 }

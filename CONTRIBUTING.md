@@ -41,7 +41,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 ```
 
-The offline suite needs no network or credentials. Note that `--all-features` selects the quiche QUIC backend; the default-features check covers quinn.
+The offline suite needs no network or credentials. `--all-features` selects the quiche QUIC backend; the default-features check covers quinn.
 
 ## Live tests
 
@@ -54,14 +54,20 @@ cargo test -p libcfd --test live quick:: -- --ignored --test-threads=1
 # Named tunnels; requires NAMED_TUNNEL_TOKEN in the environment
 cargo test -p libcfd --test live named:: -- --ignored --test-threads=1
 
-# quiche backend
+# quiche backend (quick:: or named::)
 cargo test -p libcfd --test live --features quic-edge-quiche \
   quick::live_quick_quic_quiche_serves_http -- --ignored --exact --test-threads=1
 ```
 
 Named tests require a remotely managed tunnel with routed ingress hostnames. The WebSocket and TCP tests also need matching ingress rules. Missing prerequisites make a test fail; it is not skipped.
 
-Live tests cache credentials under `tests/state/` at the workspace root. That directory is gitignored and contains real secrets, so never commit or share its contents. Set `RUST_LOG` to control test log output.
+Live tests keep their state in `~/.cache/libcfd/live/` (or `$XDG_CACHE_HOME/libcfd/live/`; set `LIBCFD_LIVE_STATE` to use another directory). Every checkout and worktree shares it. It holds real secrets, so never share its contents.
+
+Quick-tunnel tests share one cached tunnel, replaced when the edge rejects it or after ten idle minutes. Set `LIBCFD_LIVE_FRESH=1` to start with a new one. After the quick tunnel API returns HTTP 429, tests stop calling it for 15 minutes; delete `quick_tunnel_cooldown` in the state directory to retry sooner.
+
+On Linux, set `LIBCFD_LIVE_BIND_DEVICE` to bind libcfd's sockets to one network interface.
+
+Set `RUST_LOG` to control test log output.
 
 ## API documentation
 

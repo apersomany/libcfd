@@ -8,17 +8,17 @@ use crate::origin::responder::HttpResponder;
 /// Handles HTTP requests from the edge.
 ///
 /// Implementations must be `Send + Sync` so requests can be handled
-/// concurrently. `handle` is synchronous: the outcome is written into
-/// `respond` and the transport delivers it to the edge. Handlers that need
-/// to await origin I/O (e.g. proxying to an origin server) spawn a task
-/// that calls [`send`](HttpResponder::send) or [`fail`](HttpResponder::fail)
-/// when the work completes. Scheduling that work is the consumer's
-/// responsibility; do not block `handle` waiting for it. Responders are
-/// single-use; dropping one without responding reports a missing response.
+/// concurrently. `handle` is synchronous: write the outcome into `respond`
+/// and the transport delivers it to the edge. Handlers that await origin I/O
+/// (for example, proxying to an upstream server) spawn a task that calls
+/// [`send`](HttpResponder::send) or [`fail`](HttpResponder::fail) when the
+/// work completes. Scheduling that work is the consumer's responsibility; do
+/// not block `handle` waiting for it. Responders are single-use; dropping one
+/// without responding reports `"origin handler produced no response"`.
 ///
-/// The request body streams from the edge: handlers read it incrementally
-/// through `request.body` (`futures_util::io::AsyncRead`) and may respond
-/// before it is fully consumed.
+/// The request body streams from the edge through `request.body`
+/// (`futures_io::AsyncRead`), and handlers may respond before consuming it
+/// completely.
 pub trait HttpOrigin: Send + Sync {
     /// Handles one HTTP request from the edge and writes the response (or
     /// failure) into `respond`.
@@ -34,7 +34,7 @@ where
     }
 }
 
-#[cfg(all(test, edge_conn))]
+#[cfg(all(test, edge_connection))]
 mod tests {
     use futures_util::io::AsyncReadExt;
 
@@ -54,8 +54,8 @@ mod tests {
                 loop {
                     match request.body.read(&mut chunk).await {
                         Ok(0) => break,
-                        Ok(n) => bytes.extend_from_slice(&chunk[..n]),
-                        Err(e) => return respond.fail(format!("read failed: {e}")),
+                        Ok(bytes_read) => bytes.extend_from_slice(&chunk[..bytes_read]),
+                        Err(error) => return respond.fail(format!("read failed: {error}")),
                     }
                 }
                 respond.send(Response::new(

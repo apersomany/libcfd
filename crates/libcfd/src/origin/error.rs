@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Errors from origin handlers and their byte streams.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The origin handler returned an error.
     #[error("origin handler error: {0}")]

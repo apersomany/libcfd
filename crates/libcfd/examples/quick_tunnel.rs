@@ -1,32 +1,30 @@
-//! Creates a quick tunnel and serves HTTP requests through a simple origin.
+//! Serves a "hello" page on a temporary `*.trycloudflare.com` URL.
 //!
-//! Run with: cargo run --example quick_tunnel
+//! ```text
+//! cargo run -p libcfd --example quick_tunnel
+//! ```
 //!
-//! The tunnel runs until Ctrl-C. The printed hostname is the public URL.
+//! Prints the public URL, then serves until Ctrl-C.
 
 use libcfd::{
     Body, HttpOrigin, HttpResponder, QuickTunnelOptions, Request, Response, RunOptions,
     create_quick_tunnel, run_quick_tunnel,
 };
 
-#[derive(Clone)]
-struct HelloOrigin;
+struct Hello;
 
-impl HttpOrigin for HelloOrigin {
+impl HttpOrigin for Hello {
     fn handle(&self, request: Request, respond: HttpResponder) {
-        let body = format!(
-            "hello from libcfd!\nmethod={}\nuri={}\n",
-            request.method, request.uri
-        );
         let mut headers = http::HeaderMap::new();
         headers.insert(
             http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("text/plain"),
+            http::HeaderValue::from_static("text/plain; charset=utf-8"),
         );
+        let text = format!("hello from libcfd\n{} {}\n", request.method, request.uri);
         respond.send(Response::new(
             http::StatusCode::OK,
             headers,
-            Body::from_bytes(body.into_bytes()),
+            Body::from_bytes(text.into_bytes()),
         ));
     }
 }
@@ -35,15 +33,11 @@ impl HttpOrigin for HelloOrigin {
 async fn main() -> Result<(), libcfd::Error> {
     tracing_subscriber::fmt::init();
 
-    let options = QuickTunnelOptions::default();
-    println!("requesting a quick tunnel from {}", options.service_url);
-    let tunnel = create_quick_tunnel(&options).await?;
-    println!("tunnel created: {}", tunnel.url());
+    let tunnel = create_quick_tunnel(&QuickTunnelOptions::default()).await?;
+    println!("serving on {}", tunnel.url());
 
-    let run_options = RunOptions::default();
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
-        println!("shutting down");
     };
-    run_quick_tunnel(tunnel, HelloOrigin, shutdown, &run_options).await
+    run_quick_tunnel(tunnel, Hello, shutdown, &RunOptions::default()).await
 }

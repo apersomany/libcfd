@@ -19,20 +19,21 @@ pub use quick::{QuickTunnel, QuickTunnelOptions, create_quick_tunnel};
 
 use crate::error::{Error as CrateError, Result};
 
-/// A tunnel identity, containing everything an edge connection needs to
-/// register: the account tag, the tunnel id, and the tunnel secret.
+/// Tunnel identity carrying the account tag, tunnel id, and tunnel secret
+/// required to register with the edge.
 ///
 /// Quick tunnels are created through the HTTP API and carry a public
 /// hostname; named tunnels are provisioned by an administrator and loaded
-/// from a credentials file or token. `Debug` delegates to the identities'
-/// secret-redacting implementations; serialization still contains secrets.
+/// from a credentials file or connector token. `Debug` delegates to the
+/// inner types' secret-redacting implementations; serialization still
+/// contains secrets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Tunnel {
-    /// A tunnel created through the quick tunnel HTTP API.
+    /// Tunnel created through the quick tunnel HTTP API.
     #[cfg(feature = "quick-tunnel")]
     Quick(QuickTunnel),
-    /// A tunnel loaded from a cloudflared credentials file.
+    /// Tunnel loaded from a credentials file or connector token.
     #[cfg(feature = "named-tunnel")]
     Named(NamedTunnel),
 }
@@ -54,9 +55,9 @@ impl Tunnel {
     pub fn account_tag(&self) -> &str {
         match self {
             #[cfg(feature = "quick-tunnel")]
-            Self::Quick(t) => &t.account_tag,
+            Self::Quick(tunnel) => &tunnel.account_tag,
             #[cfg(feature = "named-tunnel")]
-            Self::Named(t) => &t.account_tag,
+            Self::Named(tunnel) => &tunnel.account_tag,
         }
     }
 
@@ -64,9 +65,9 @@ impl Tunnel {
     pub fn tunnel_secret(&self) -> &[u8] {
         match self {
             #[cfg(feature = "quick-tunnel")]
-            Self::Quick(t) => &t.secret,
+            Self::Quick(tunnel) => &tunnel.tunnel_secret,
             #[cfg(feature = "named-tunnel")]
-            Self::Named(t) => &t.tunnel_secret,
+            Self::Named(tunnel) => &tunnel.tunnel_secret,
         }
     }
 
@@ -74,9 +75,9 @@ impl Tunnel {
     pub fn tunnel_identifier(&self) -> &str {
         match self {
             #[cfg(feature = "quick-tunnel")]
-            Self::Quick(t) => &t.tunnel_identifier,
+            Self::Quick(tunnel) => &tunnel.tunnel_identifier,
             #[cfg(feature = "named-tunnel")]
-            Self::Named(t) => &t.tunnel_identifier,
+            Self::Named(tunnel) => &tunnel.tunnel_identifier,
         }
     }
 
@@ -89,7 +90,7 @@ impl Tunnel {
     #[cfg(feature = "quick-tunnel")]
     pub fn hostname(&self) -> Option<&str> {
         match self {
-            Self::Quick(t) => Some(&t.hostname),
+            Self::Quick(tunnel) => Some(&tunnel.hostname),
             #[cfg(feature = "named-tunnel")]
             Self::Named(_) => None,
         }
@@ -101,7 +102,7 @@ impl Tunnel {
     pub(crate) fn region_override(&self) -> Option<String> {
         match self {
             #[cfg(feature = "named-tunnel")]
-            Self::Named(t) => t.endpoint.clone(),
+            Self::Named(tunnel) => tunnel.endpoint.clone(),
             #[cfg(feature = "quick-tunnel")]
             Self::Quick(_) => None,
         }
@@ -109,9 +110,21 @@ impl Tunnel {
 }
 
 pub(crate) fn parse_tunnel_identifier(identifier: &str) -> Result<[u8; 16]> {
-    let uuid = uuid::Uuid::parse_str(identifier)
-        .map_err(|e| CrateError::invalid_tunnel_identifier(format!("{identifier:?}: {e}")))?;
+    let uuid = uuid::Uuid::parse_str(identifier).map_err(|error| {
+        CrateError::invalid_tunnel_identifier(format!("{identifier:?}: {error}"))
+    })?;
     Ok(*uuid.as_bytes())
+}
+
+#[cfg(all(test, feature = "quick-tunnel"))]
+pub(crate) fn sample_quick_tunnel() -> QuickTunnel {
+    QuickTunnel {
+        tunnel_identifier: "6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f".into(),
+        name: String::new(),
+        hostname: "abc.trycloudflare.com".into(),
+        account_tag: "tag".into(),
+        tunnel_secret: b"secret".to_vec(),
+    }
 }
 
 #[cfg(test)]
@@ -119,20 +132,9 @@ mod tests {
     use super::*;
 
     #[cfg(feature = "quick-tunnel")]
-    fn quick() -> QuickTunnel {
-        QuickTunnel {
-            tunnel_identifier: "6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f".into(),
-            name: String::new(),
-            hostname: "abc.trycloudflare.com".into(),
-            account_tag: "tag".into(),
-            secret: b"secret".to_vec(),
-        }
-    }
-
-    #[cfg(feature = "quick-tunnel")]
     #[test]
     fn tunnel_quick_serializes_to_expected_shape() {
-        let tunnel = Tunnel::quick(quick());
+        let tunnel = Tunnel::quick(sample_quick_tunnel());
         let json = serde_json::to_value(&tunnel).unwrap();
         assert_eq!(
             json,
@@ -150,7 +152,7 @@ mod tests {
     #[cfg(feature = "quick-tunnel")]
     #[test]
     fn tunnel_identifier_bytes_parse() {
-        let tunnel = Tunnel::quick(quick());
+        let tunnel = Tunnel::quick(sample_quick_tunnel());
         assert_eq!(
             tunnel.tunnel_identifier_bytes().unwrap(),
             [
@@ -164,8 +166,8 @@ mod tests {
     fn tunnel_debug_redacts_registration_secrets() {
         #[cfg(feature = "quick-tunnel")]
         {
-            let quick = quick();
-            let secret_bytes = format!("{:?}", quick.secret);
+            let quick = sample_quick_tunnel();
+            let secret_bytes = format!("{:?}", quick.tunnel_secret);
             for debug in [format!("{quick:?}"), format!("{:?}", Tunnel::quick(quick))] {
                 assert!(debug.contains("abc.trycloudflare.com"));
                 assert!(!debug.contains(&secret_bytes));
@@ -193,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_tunnel_identifier_rejects_invalid_uuids() {
+    fn tunnel_identifier_parser_rejects_invalid_uuids() {
         assert!(parse_tunnel_identifier("").is_err());
         assert!(parse_tunnel_identifier("not-a-uuid").is_err());
         assert!(parse_tunnel_identifier("6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f").is_ok());

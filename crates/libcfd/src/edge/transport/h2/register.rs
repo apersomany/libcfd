@@ -19,19 +19,19 @@ pub(crate) async fn handle_control_stream(
     mut respond: SendResponse<Bytes>,
     shared: Arc<H2Shared>,
     registration_tx: tokio::sync::oneshot::Sender<Result<()>>,
-) -> Result<()> {
+) {
     let send = match respond.send_response(http::Response::new(()), false) {
         Ok(send) => send,
-        Err(e) => {
-            let error = Error::h2(format!("control stream response failed: {e}"));
+        Err(error) => {
+            let error = Error::h2(format!("control stream response failed: {error}"));
             let _ = registration_tx.send(Err(error));
-            return Ok(());
+            return;
         }
     };
     let body = request.into_body();
-    let bidi = H2Bidirectional::new(body, send);
+    let bidirectional = H2Bidirectional::new(body, send);
     let result = control::register_on_stream(
-        bidi,
+        bidirectional,
         &shared.tunnel,
         &shared.registration_options,
         &shared.configuration_json,
@@ -39,14 +39,13 @@ pub(crate) async fn handle_control_stream(
     .await;
     let client = match result {
         Ok((_details, client)) => client,
-        Err(e) => {
-            let _ = registration_tx.send(Err(e));
-            return Ok(());
+        Err(error) => {
+            let _ = registration_tx.send(Err(error));
+            return;
         }
     };
     shared.registered.fire();
     let _ = registration_tx.send(Ok(()));
     shared.control_shutdown.notified().await;
     let _ = control::unregister(client, shared.grace_period).await;
-    Ok(())
 }

@@ -17,6 +17,7 @@ use crate::edge::transport::h2::H2EdgeConnection;
 use crate::edge::transport::quic::QuicConnection;
 use crate::error::{Error, Result};
 use crate::origin::Origin;
+use crate::socket::ConfigureSocket;
 use crate::tunnel::Tunnel;
 
 use options::select_transport;
@@ -43,22 +44,26 @@ impl EdgeConnector {
         &self.options
     }
 
-    /// Runs the tunnel until `shutdown` resolves or a permanent error
-    /// occurs, reconnecting with exponential backoff on connection loss.
+    /// Runs the tunnel until `shutdown` resolves or a permanent error occurs,
+    /// reconnecting with exponential backoff on connection loss.
     ///
     /// Requires an active Tokio runtime with I/O and time enabled for edge
     /// sockets, timers, and internal tasks. Origin dispatch is synchronous;
-    /// consumers schedule any asynchronous origin work themselves.
+    /// consumers schedule any asynchronous origin work themselves and must
+    /// not block inside handlers.
     ///
-    /// Discovery and establishment are interruptible. Once connected, shutdown
-    /// awaits transport unregister/drain/close attempts with grace-period
-    /// timeouts, then aborts and joins remaining library-owned serving tasks.
-    /// New requests are accepted until the edge answers the unregister, since
-    /// it keeps routing requests to the connection until then.
-    /// This does not guarantee completed requests or an overall shutdown bound;
-    /// synchronous handlers must not block, and consumer-scheduled work remains
-    /// consumer-owned. Dropping this future closes connections and aborts owned
-    /// tasks without graceful unregister/drain.
+    /// # Cancellation
+    ///
+    /// Resolving `shutdown` before a connection is up returns immediately.
+    /// Once connected, libcfd asks the edge to unregister the connection and
+    /// keeps serving until the edge confirms, since the edge routes requests
+    /// to it until then. It then waits for in-flight requests and closes the
+    /// connection. [`EdgeOptions::grace_period`] limits each of these steps;
+    /// the shutdown as a whole has no fixed limit.
+    ///
+    /// Dropping the future closes the connection and stops libcfd's own tasks
+    /// at once, without unregistering. Tasks you spawned for origin work keep
+    /// running either way.
     pub async fn run(
         &self,
         tunnel: Tunnel,
@@ -81,7 +86,7 @@ impl EdgeConnector {
                 quic_failures,
                 self.options.maximum_quic_failures,
             );
-            // A named tunnel's credentials can carry an Endpoint that acts as the region (cloudflared treats region and endpoint interchangeably).
+            // Named tunnel credentials can carry an Endpoint that acts as the edge region.
             let region = self
                 .options
                 .region
@@ -89,13 +94,17 @@ impl EdgeConnector {
                 .or_else(|| tunnel.region_override());
             let discovery = tokio::select! {
                 _ = &mut shutdown => return Ok(()),
-                result = discover_edges(region.as_deref(), self.options.edge_ip_version.as_deref()) => result,
+                result = discover_edges(
+                    region.as_deref(),
+                    self.options.edge_ip_version.as_deref(),
+                    self.options.configure_socket.as_ref(),
+                ) => result,
             };
             let edges = match discovery {
                 Ok(edges) => edges,
-                Err(e) => {
-                    // Discovery failure is retryable: cloudflared keeps retrying rather than aborting the run.
-                    tracing::warn!("edge discovery failed, retrying: {e}");
+                Err(error) => {
+                    // Discovery failure is retryable; cloudflared keeps retrying rather than aborting.
+                    tracing::warn!("edge discovery failed, retrying: {error}");
                     attempt = attempt.saturating_add(1);
                     let delay = retry_delay(attempt, self.options.backoff);
                     tracing::debug!(attempt, ?delay, "retrying edge discovery");
@@ -106,17 +115,14 @@ impl EdgeConnector {
                     continue;
                 }
             };
-            #[cfg(quic_any)]
-            let mut quic_broken = false;
-            #[cfg(not(quic_any))]
-            let _quic_broken = false;
             for edge in &edges {
                 let established = tokio::select! {
                     _ = &mut shutdown => return Ok(()),
                     result = build_connection(
                         transport,
                         edge.address,
-                        self.options.ca_cert_pem.as_deref(),
+                        self.options.ca_certificate_pem.as_deref(),
+                        self.options.configure_socket.as_ref(),
                         self.options.connect_timeout,
                     ) => result,
                 };
@@ -160,31 +166,38 @@ impl EdgeConnector {
                         tracing::warn!(address = %edge.address, "duplicate connection, trying next edge");
                         continue;
                     }
-                    Err(e) if e.is_permanent() => return Err(e),
-                    Err(e) => {
-                        tracing::warn!(address = %edge.address, ?transport, "edge connection failed: {e}");
+                    Err(error) if error.is_permanent() => return Err(error),
+                    Err(error) => {
+                        tracing::warn!(address = %edge.address, ?transport, "edge connection failed: {error}");
                     }
                 }
-                #[cfg(quic_any)]
-                if quic_timed_out && transport == Transport::Quic {
-                    quic_broken = true;
-                }
-                if let Some(registered_at) = registered_at
-                    && registered_at.elapsed() >= self.options.grace_period
-                {
+                let healthy = registered_at.is_some_and(|registered_at| {
+                    registered_at.elapsed() >= self.options.grace_period
+                });
+                if healthy {
                     attempt = 0;
                     tracing::debug!("reconnect backoff reset after a healthy connection period");
                 }
-            }
-            #[cfg(quic_any)]
-            if transport == Transport::Quic {
-                if quic_broken {
-                    // An idle-timeout QUIC failure falls back immediately (cloudflared's isQuicBroken path).
-                    quic_failures = quic_failures
-                        .saturating_add(1)
-                        .max(self.options.maximum_quic_failures);
-                } else {
-                    quic_failures = quic_failures.saturating_add(1);
+                #[cfg(quic_any)]
+                if transport == Transport::Quic {
+                    quic_failures = if healthy {
+                        0
+                    } else if quic_timed_out {
+                        // An idle timeout means UDP is being dropped, so fall
+                        // back at once, as cloudflared does.
+                        self.options.maximum_quic_failures
+                    } else {
+                        quic_failures.saturating_add(1)
+                    };
+                    let next = select_transport(
+                        self.options.transport,
+                        quic_failures,
+                        self.options.maximum_quic_failures,
+                    );
+                    if next != Transport::Quic {
+                        tracing::info!(quic_failures, "falling back from QUIC to HTTP/2");
+                        break;
+                    }
                 }
             }
             attempt = attempt.saturating_add(1);
@@ -203,23 +216,26 @@ impl EdgeConnector {
 async fn build_connection(
     transport: Transport,
     edge: std::net::SocketAddr,
-    ca_cert_pem: Option<&[u8]>,
+    ca_certificate_pem: Option<&[u8]>,
+    configure_socket: Option<&ConfigureSocket>,
     connect_timeout: std::time::Duration,
 ) -> Result<Box<dyn EdgeConnection>> {
     match transport {
         #[cfg(quic_any)]
         Transport::Quic => {
-            let connection =
-                tokio::time::timeout(connect_timeout, QuicConnection::connect(edge, ca_cert_pem))
-                    .await
-                    .map_err(|_| Error::quic("edge connection timed out"))??;
+            let connection = tokio::time::timeout(
+                connect_timeout,
+                QuicConnection::connect(edge, ca_certificate_pem, configure_socket),
+            )
+            .await
+            .map_err(|_| Error::quic("edge connection timed out"))??;
             Ok(Box::new(connection))
         }
         #[cfg(feature = "h2-edge")]
         Transport::H2 => {
-            let (connection, _) = tokio::time::timeout(
+            let connection = tokio::time::timeout(
                 connect_timeout,
-                H2EdgeConnection::connect(edge, ca_cert_pem),
+                H2EdgeConnection::connect(edge, ca_certificate_pem, configure_socket),
             )
             .await
             .map_err(|_| Error::h2("edge connection timed out"))??;
@@ -227,5 +243,60 @@ async fn build_connection(
         }
         #[cfg(all(quic_any, feature = "h2-edge"))]
         Transport::Auto => unreachable!("transport selection resolves auto before connecting"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::socket::{SocketKind, SocketPurpose};
+
+    async fn socket_seen_by_callback(transport: Transport) -> (SocketKind, SocketPurpose) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let configure: ConfigureSocket = {
+            let seen = seen.clone();
+            Arc::new(move |socket| {
+                seen.lock().unwrap().push((socket.kind(), socket.purpose()));
+                Err(std::io::Error::other("refused"))
+            })
+        };
+
+        let result = build_connection(
+            transport,
+            "127.0.0.1:9".parse().unwrap(),
+            None,
+            Some(&configure),
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert!(
+            result.is_err(),
+            "the callback's error should fail the connection"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        seen[0]
+    }
+
+    #[cfg(quic_any)]
+    #[tokio::test]
+    async fn quic_edge_socket_goes_through_configure_socket() {
+        assert_eq!(
+            socket_seen_by_callback(Transport::Quic).await,
+            (SocketKind::Udp, SocketPurpose::Edge)
+        );
+    }
+
+    #[cfg(feature = "h2-edge")]
+    #[tokio::test]
+    async fn h2_edge_socket_goes_through_configure_socket() {
+        assert_eq!(
+            socket_seen_by_callback(Transport::H2).await,
+            (SocketKind::Tcp, SocketPurpose::Edge)
+        );
     }
 }

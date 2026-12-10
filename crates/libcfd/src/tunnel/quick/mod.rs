@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::socket::ConfigureSocket;
 
 use super::parse_tunnel_identifier;
 
@@ -14,13 +15,30 @@ use super::parse_tunnel_identifier;
 pub const DEFAULT_QUICK_SERVICE_URL: &str = "https://api.trycloudflare.com";
 
 /// Options for [`create_quick_tunnel`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct QuickTunnelOptions {
     /// Base URL of the quick tunnel service. Defaults to
-    /// `DEFAULT_QUICK_SERVICE_URL`.
+    /// `"https://api.trycloudflare.com"`.
     pub service_url: String,
     /// HTTP timeout for the creation request.
     pub http_timeout: Duration,
+    /// Adjusts the socket opened for the API request before it connects.
+    /// See [`ConfigureSocket`].
+    pub configure_socket: Option<ConfigureSocket>,
+}
+
+impl std::fmt::Debug for QuickTunnelOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("QuickTunnelOptions")
+            .field("service_url", &self.service_url)
+            .field("http_timeout", &self.http_timeout)
+            .field(
+                "configure_socket",
+                &self.configure_socket.as_ref().map(|_| "<callback>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for QuickTunnelOptions {
@@ -28,45 +46,48 @@ impl Default for QuickTunnelOptions {
         Self {
             service_url: DEFAULT_QUICK_SERVICE_URL.to_string(),
             http_timeout: Duration::from_secs(15),
+            configure_socket: None,
         }
     }
 }
 
-/// A quick tunnel created through the HTTP API.
+/// Quick tunnel created through the trycloudflare.com HTTP API.
 ///
-/// The hostname is the public URL; the account tag, tunnel id and secret are
-/// the credentials used to register with the edge.
+/// `hostname` is the bare public DNS name; call [`QuickTunnel::url`] to
+/// format it with the `https://` scheme. The account tag, tunnel id, and
+/// secret are the credentials used to register with the edge.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct QuickTunnel {
-    /// The tunnel id as a UUID string.
+    /// Tunnel id as a UUID string.
     #[serde(rename = "tunnel_id")]
     pub tunnel_identifier: String,
-    /// The tunnel name assigned by the service.
+    /// Tunnel name assigned by the service.
     pub name: String,
-    /// The public hostname.
+    /// Bare public DNS hostname (for example, `example.trycloudflare.com`).
     pub hostname: String,
-    /// The account tag that owns the tunnel.
+    /// Account tag that owns the tunnel.
     pub account_tag: String,
-    /// The registration secret (sensitive opaque bytes), redacted in `Debug`
+    /// Registration secret (sensitive opaque bytes), redacted in `Debug`
     /// but included in serialization.
-    #[serde(with = "crate::tunnel::secret")]
-    pub secret: Vec<u8>,
+    #[serde(rename = "secret", with = "crate::tunnel::secret")]
+    pub tunnel_secret: Vec<u8>,
 }
 
 impl std::fmt::Debug for QuickTunnel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("QuickTunnel")
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("QuickTunnel")
             .field("tunnel_identifier", &self.tunnel_identifier)
             .field("name", &self.name)
             .field("hostname", &self.hostname)
             .field("account_tag", &self.account_tag)
-            .field("secret", &"[REDACTED]")
+            .field("tunnel_secret", &"[REDACTED]")
             .finish()
     }
 }
 
 impl QuickTunnel {
-    /// The public URL of the quick tunnel.
+    /// Public `https://` URL of the quick tunnel.
     pub fn url(&self) -> String {
         if self.hostname.starts_with("https://") {
             self.hostname.clone()
@@ -117,17 +138,23 @@ struct QuickTunnelError {
 
 /// Requests a new quick tunnel from the service.
 ///
-/// This mirrors `cloudflared tunnel --url` with no account: the service
-/// assigns the tunnel and returns its credentials. Requires an active
-/// Tokio runtime with I/O and time enabled. HTTPS verification uses bundled
-/// `webpki-roots`, not the OS trust store or edge `ca_cert_pem` options.
+/// Mirrors `cloudflared tunnel --url` with no account: the service assigns
+/// the tunnel and returns its credentials. Requires an active Tokio runtime
+/// with I/O and time enabled. HTTPS verification uses bundled `webpki-roots`
+/// only, not the system CA PEM bundle or edge `ca_certificate_pem` options.
 pub async fn create_quick_tunnel(options: &QuickTunnelOptions) -> Result<QuickTunnel> {
     let url = format!("{}/tunnel", options.service_url.trim_end_matches('/'));
     let headers = vec![(
         http::header::USER_AGENT,
         format!("cloudflared/{}", env!("CARGO_PKG_VERSION")),
     )];
-    let (status, body) = api::post_empty(&url, &headers, options.http_timeout).await?;
+    let (status, body) = api::post_empty(
+        &url,
+        &headers,
+        options.http_timeout,
+        options.configure_socket.as_ref(),
+    )
+    .await?;
     if status >= 300 {
         let message = String::from_utf8_lossy(&body);
         return Err(Error::quick_tunnel_api(format!(
@@ -139,13 +166,13 @@ pub async fn create_quick_tunnel(options: &QuickTunnelOptions) -> Result<QuickTu
 
 /// Validates and decodes a quick tunnel API response body.
 pub(crate) fn parse_response(body: &[u8]) -> Result<QuickTunnel> {
-    let data: QuickTunnelResponse =
-        serde_json::from_slice(body).map_err(|e| Error::quick_tunnel_response(e.to_string()))?;
+    let data: QuickTunnelResponse = serde_json::from_slice(body)
+        .map_err(|error| Error::quick_tunnel_response(error.to_string()))?;
     if !data.success {
         let message = data
             .errors
             .first()
-            .map(|e| format!("{}: {}", e.code, e.message))
+            .map(|error| format!("{}: {}", error.code, error.message))
             .unwrap_or_else(|| "unknown error".into());
         return Err(Error::quick_tunnel_api(message));
     }
@@ -162,71 +189,56 @@ pub(crate) fn parse_response(body: &[u8]) -> Result<QuickTunnel> {
         name: result.name,
         hostname: result.hostname,
         account_tag: result.account_tag,
-        secret: result.secret,
+        tunnel_secret: result.secret,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn quick() -> QuickTunnel {
-        QuickTunnel {
-            tunnel_identifier: "6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f".into(),
-            name: String::new(),
-            hostname: "abc.trycloudflare.com".into(),
-            account_tag: "tag".into(),
-            secret: b"secret".to_vec(),
-        }
-    }
+    use crate::tunnel::sample_quick_tunnel;
 
     #[test]
     fn quick_tunnel_url_prepends_scheme() {
-        let t = quick();
-        assert_eq!(t.url(), "https://abc.trycloudflare.com");
+        let tunnel = sample_quick_tunnel();
+        assert_eq!(tunnel.url(), "https://abc.trycloudflare.com");
     }
 
     #[test]
     fn quick_tunnel_url_keeps_scheme() {
-        let mut t = quick();
-        t.hostname = "https://abc.trycloudflare.com".into();
-        assert_eq!(t.url(), "https://abc.trycloudflare.com");
+        let mut tunnel = sample_quick_tunnel();
+        tunnel.hostname = "https://abc.trycloudflare.com".into();
+        assert_eq!(tunnel.url(), "https://abc.trycloudflare.com");
     }
 
     #[test]
-    fn parses_api_response() {
+    fn quick_response_accepts_valid_payload() {
         let body = br#"{"success":true,"result":{"id":"6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f","name":"","hostname":"random.trycloudflare.com","account_tag":"abc123","secret":"c2VjcmV0"}}"#;
-        let data: QuickTunnelResponse = serde_json::from_slice(body).unwrap();
-        assert!(data.success);
-        let r = data.result.unwrap();
-        assert_eq!(r.hostname, "random.trycloudflare.com");
-        assert_eq!(r.account_tag, "abc123");
-        assert_eq!(r.secret, b"secret");
+        let tunnel = parse_response(body).unwrap();
+        assert_eq!(
+            tunnel.tunnel_identifier,
+            "6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f"
+        );
+        assert_eq!(tunnel.hostname, "random.trycloudflare.com");
+        assert_eq!(tunnel.account_tag, "abc123");
+        assert_eq!(tunnel.tunnel_secret, b"secret");
     }
 
     #[test]
-    fn parses_api_error() {
-        let body = br#"{"success":false,"errors":[{"code":10000,"message":"nope"}]}"#;
-        let data: QuickTunnelResponse = serde_json::from_slice(body).unwrap();
-        assert!(!data.success);
-        assert_eq!(data.errors[0].message, "nope");
-    }
-
-    #[test]
-    fn rejects_malformed_api_response() {
+    fn quick_response_rejects_malformed_json() {
         assert!(parse_response(b"not json").is_err());
         assert!(parse_response(b"").is_err());
         assert!(parse_response(b"{\"success\": true").is_err());
     }
 
     #[test]
-    fn rejects_api_response_missing_result() {
+    fn quick_response_rejects_missing_result() {
         assert!(parse_response(br#"{"success":true}"#).is_err());
         assert!(parse_response(br#"{"success":true,"result":null}"#).is_err());
     }
 
     #[test]
-    fn rejects_api_response_missing_id_or_hostname() {
+    fn quick_response_rejects_missing_id_or_hostname() {
         let body =
             br#"{"success":true,"result":{"name":"","account_tag":"a","secret":"c2VjcmV0"}}"#;
         let error = parse_response(body).unwrap_err();
@@ -234,14 +246,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_api_error_payload() {
+    fn quick_response_rejects_api_error_payload() {
         let body = br#"{"success":false,"errors":[{"code":10000,"message":"nope"}]}"#;
         let error = parse_response(body).unwrap_err();
         assert!(error.to_string().contains("10000: nope"), "{error}");
     }
 
     #[test]
-    fn rejects_quick_tunnel_with_invalid_secret_base64() {
+    fn quick_tunnel_rejects_invalid_secret_base64() {
         let body = br#"{"tunnel_id":"6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f","name":"","hostname":"x.trycloudflare.com","account_tag":"a","secret":"not!base64"}"#;
         assert!(serde_json::from_slice::<QuickTunnel>(body).is_err());
     }

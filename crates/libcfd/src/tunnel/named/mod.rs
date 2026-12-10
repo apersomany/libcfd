@@ -1,4 +1,4 @@
-//! Named tunnel identity loaded from a cloudflared credentials file.
+//! Named tunnel identity loaded from a credentials file or connector token.
 
 use std::path::Path;
 
@@ -9,11 +9,11 @@ use crate::error::{Error, Result};
 
 use super::parse_tunnel_identifier;
 
-/// A named tunnel loaded from a credentials file.
+/// Named tunnel identity loaded from a credentials file or connector token.
 ///
-/// The Serde layout matches cloudflared's credentials file exactly:
-/// `AccountTag`, `TunnelSecret` (standard base64) and `TunnelID` (a UUID
-/// string), with an optional `Endpoint` region override.
+/// The Serde layout matches cloudflared's credentials file:
+/// `AccountTag`, `TunnelSecret` (standard base64), and `TunnelID` (a UUID
+/// string), with an optional `Endpoint` edge region override.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct NamedTunnel {
     /// The account tag that owns the tunnel.
@@ -32,8 +32,9 @@ pub struct NamedTunnel {
 }
 
 impl std::fmt::Debug for NamedTunnel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NamedTunnel")
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NamedTunnel")
             .field("account_tag", &self.account_tag)
             .field("tunnel_identifier", &self.tunnel_identifier)
             .field("endpoint", &self.endpoint)
@@ -44,42 +45,47 @@ impl std::fmt::Debug for NamedTunnel {
 
 impl NamedTunnel {
     /// Loads tunnel credentials from a cloudflared credentials file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be read, contains invalid JSON, or
+    /// fails credential validation.
     pub fn from_credentials_file(path: impl AsRef<Path>) -> Result<NamedTunnel> {
-        let bytes = std::fs::read(path.as_ref()).map_err(|e| {
-            Error::named_tunnel_credentials(format!("failed to read credentials file: {e}"))
+        let bytes = std::fs::read(path.as_ref()).map_err(|error| {
+            Error::named_tunnel_credentials(format!("failed to read credentials file: {error}"))
         })?;
         let tunnel: NamedTunnel = serde_json::from_slice(&bytes)
-            .map_err(|e| Error::named_tunnel_credentials(e.to_string()))?;
-        if tunnel.tunnel_identifier.is_empty() {
-            return Err(Error::named_tunnel_credentials(
-                "credentials file has no TunnelID",
-            ));
-        }
-        Ok(tunnel)
+            .map_err(|error| Error::named_tunnel_credentials(error.to_string()))?;
+        tunnel.validate()
     }
 
-    /// Parses a Cloudflare dashboard connector token into tunnel
-    /// credentials.
+    /// Parses a Cloudflare dashboard connector token into tunnel credentials.
     ///
-    /// The token is what the Zero Trust dashboard shows for
-    /// `cloudflared tunnel run --token`: a standard-base64 JSON payload with
-    /// compact keys `a` (account tag), `s` (secret, base64) and `t` (tunnel
-    /// id), plus an optional `e` endpoint, matching cloudflared's
-    /// `connection.TunnelToken` layout. `Debug` redacts the registration secret;
-    /// raw fields and serialization still contain sensitive credentials.
+    /// Expects the standard-base64 JSON payload shown for
+    /// `cloudflared tunnel run --token`, with keys `a` (account tag), `s`
+    /// (base64 secret), `t` (tunnel id), and an optional `e` endpoint
+    /// (matching cloudflared's `connection.TunnelToken`). `Debug` redacts the
+    /// registration secret; raw fields and serialization still contain it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the token or embedded secret is invalid base64,
+    /// the payload is invalid JSON, or required fields are missing or malformed.
     pub fn from_token(token: &str) -> Result<NamedTunnel> {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(token)
-            .map_err(|e| {
-                Error::named_tunnel_credentials(format!("token is not valid base64: {e}"))
+            .map_err(|error| {
+                Error::named_tunnel_credentials(format!("token is not valid base64: {error}"))
             })?;
-        let payload: TokenPayload = serde_json::from_slice(&raw).map_err(|e| {
-            Error::named_tunnel_credentials(format!("token payload is not valid JSON: {e}"))
+        let payload: TokenPayload = serde_json::from_slice(&raw).map_err(|error| {
+            Error::named_tunnel_credentials(format!("token payload is not valid JSON: {error}"))
         })?;
         let secret = base64::engine::general_purpose::STANDARD
             .decode(&payload.secret)
-            .map_err(|e| {
-                Error::named_tunnel_credentials(format!("token secret is not valid base64: {e}"))
+            .map_err(|error| {
+                Error::named_tunnel_credentials(format!(
+                    "token secret is not valid base64: {error}"
+                ))
             })?;
         let tunnel = NamedTunnel {
             account_tag: payload.account_tag,
@@ -87,13 +93,17 @@ impl NamedTunnel {
             tunnel_identifier: payload.tunnel_identifier,
             endpoint: payload.endpoint,
         };
-        if tunnel.account_tag.is_empty() || tunnel.tunnel_secret.is_empty() {
+        tunnel.validate()
+    }
+
+    fn validate(self) -> Result<NamedTunnel> {
+        if self.account_tag.is_empty() || self.tunnel_secret.is_empty() {
             return Err(Error::named_tunnel_credentials(
-                "token payload is missing the account tag or secret",
+                "tunnel credentials are missing the account tag or secret",
             ));
         }
-        parse_tunnel_identifier(&tunnel.tunnel_identifier)?;
-        Ok(tunnel)
+        parse_tunnel_identifier(&self.tunnel_identifier)?;
+        Ok(self)
     }
 
     /// The 16-byte tunnel id.
@@ -182,29 +192,48 @@ mod tests {
         assert!(NamedTunnel::from_token(&token).is_err());
     }
 
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn unique(prefix: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            Self(std::env::temp_dir().join(format!("libcfd-{prefix}-{pid}-{sequence}.json")))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     #[test]
     fn credentials_file_loader_rejects_missing_file() {
-        let path = std::env::temp_dir().join("libcfd-test-named-missing-credentials.json");
-        assert!(NamedTunnel::from_credentials_file(&path).is_err());
+        let file = TempFile::unique("named-missing-credentials");
+        assert!(NamedTunnel::from_credentials_file(file.path()).is_err());
     }
 
     #[test]
     fn credentials_file_loader_rejects_malformed_files() {
-        let path = std::env::temp_dir().join("libcfd-test-named-malformed-credentials.json");
+        let file = TempFile::unique("named-malformed-credentials");
         let cases: &[&[u8]] = &[
             b"not json",
-            // Invalid secret base64.
             br#"{"AccountTag":"a","TunnelSecret":"!!","TunnelID":"550e8400-e29b-41d4-a716-446655440000"}"#,
-            // Empty tunnel id.
             br#"{"AccountTag":"a","TunnelSecret":"dG9wLXNlY3JldA==","TunnelID":""}"#,
         ];
         for case in cases {
-            std::fs::write(&path, case).unwrap();
+            std::fs::write(file.path(), case).unwrap();
             assert!(
-                NamedTunnel::from_credentials_file(&path).is_err(),
+                NamedTunnel::from_credentials_file(file.path()).is_err(),
                 "case {case:?}"
             );
         }
-        std::fs::remove_file(&path).ok();
     }
 }

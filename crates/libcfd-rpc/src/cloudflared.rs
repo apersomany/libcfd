@@ -2,9 +2,9 @@
 //!
 //! The edge opens a dedicated RPC stream (prefixed with the RPC protocol
 //! signature) and calls the connector's main interface: `updateConfiguration`
-//! pushes the remotely-managed tunnel configuration (its ingress rules and
-//! therefore its public hostnames), while the UDP session methods manage
-//! QUIC datagram sessions, which libcfd does not support.
+//! pushes the remotely managed tunnel configuration (its ingress rules and
+//! public hostnames), while the UDP session methods manage QUIC datagram
+//! sessions, which libcfd does not support.
 
 use capnp::private::capability::{ClientHook, ParamsHook, ResultsHook};
 use capnp::traits::ImbueMut;
@@ -32,18 +32,18 @@ pub struct UpdateConfigurationResponse {
     pub error: String,
 }
 
-/// The connector's reply to `registerUdpSession`.
+/// Connector's reply to `registerUdpSession`.
 #[derive(Debug, Clone, Default)]
 pub struct RegisterUdpSessionResponse {
-    /// An empty string on success.
+    /// Empty string on success.
     pub error: String,
-    /// Session spans (unused by libcfd).
+    /// Tracing span context bytes returned to the edge.
     pub spans: Vec<u8>,
 }
 
 /// Handlers for the RPC calls the edge makes on the connector.
 pub trait CloudflaredHandler: Send + Sync {
-    /// Applies a remotely-managed configuration push from the edge.
+    /// Applies a remotely managed configuration push from the edge.
     fn update_configuration(
         &self,
         version: i32,
@@ -79,22 +79,22 @@ where
     H: CloudflaredHandler,
 {
     loop {
-        // Capnp reads and reply building stay in this scope so no non-Send capnp state crosses an await (mirroring the RPC client's rule).
+        // Cap'n Proto reads and reply building stay in this scope so no non-Send state crosses an await.
         let reply: Option<Vec<u8>> = {
             let reader = match read_message(stream).await {
                 Ok(reader) => reader,
                 Err(RpcError::Eof) => return Ok(()),
-                Err(e) => return Err(e),
+                Err(error) => return Err(error),
             };
             let root = reader.get_root::<rpc_capnp::message::Reader>()?;
             match root.reborrow().which()? {
-                rpc_capnp::message::Bootstrap(b) => {
-                    let question = b?.get_question_id();
+                rpc_capnp::message::Bootstrap(bootstrap) => {
+                    let question = bootstrap?.get_question_id();
                     tracing::debug!(question, "edge bootstrapped the RPC stream");
                     Some(build_bootstrap_return(question)?)
                 }
-                rpc_capnp::message::Call(c) => {
-                    let call = c?;
+                rpc_capnp::message::Call(call) => {
+                    let call = call?;
                     let question = call.get_question_id();
                     tracing::debug!(
                         question,
@@ -125,6 +125,13 @@ where
                             build_register_udp_session_return(question, &response)?
                         }
                         Method::UnregisterUdpSession => {
+                            let parameters = call.reborrow().get_params()?.get_content().get_as::<
+                                tunnelrpc_capnp::session_manager::unregister_udp_session_params::Reader<'_>,
+                            >()?;
+                            handler.unregister_udp_session(
+                                &session_identifier_bytes(parameters.get_session_id()?),
+                                parameters.get_message()?.to_str()?,
+                            );
                             build_unregister_udp_session_return(question)?
                         }
                         Method::Unknown => {
@@ -133,7 +140,7 @@ where
                                 method_id = call.get_method_id(),
                                 "edge called an unknown RPC method"
                             );
-                            crate::rpc::build_exception(question, "unimplemented")?
+                            crate::rpc::build_exception(question, "unimplemented")
                         }
                     };
                     Some(reply)
@@ -180,8 +187,8 @@ fn classify(interface_identifier: u64, method_identifier: u16) -> Method {
 /// Copies a data blob into a 16-byte session id, zero-padding short inputs.
 fn session_identifier_bytes(data: &[u8]) -> [u8; 16] {
     let mut identifier = [0u8; 16];
-    let n = data.len().min(16);
-    identifier[..n].copy_from_slice(&data[..n]);
+    let copy_length = data.len().min(16);
+    identifier[..copy_length].copy_from_slice(&data[..copy_length]);
     identifier
 }
 
@@ -190,18 +197,21 @@ fn session_identifier_bytes(data: &[u8]) -> [u8; 16] {
 /// capnp-go answers a bootstrap question.
 fn build_bootstrap_return(question: u32) -> Result<Vec<u8>> {
     // The capability table must outlive the message so the interface pointer below can reference it.
-    let mut caps: capnp::private::layout::CapTable = Vec::new();
+    let mut capability_table: capnp::private::layout::CapTable = Vec::new();
     let mut message = capnp::message::Builder::new_default();
     let root = message.init_root::<rpc_capnp::message::Builder>();
-    let mut ret = root.init_return();
-    ret.set_answer_id(question);
-    let mut results = ret.init_results();
+    let mut return_message = root.init_return();
+    return_message.set_answer_id(question);
+    let mut results = return_message.init_results();
     let mut payload = results.reborrow();
     let mut content = payload.reborrow().init_content();
-    content.imbue_mut(&mut caps);
+    content.imbue_mut(&mut capability_table);
     content.set_as_capability(Box::new(DummyHook));
-    let mut ctab = payload.reborrow().init_cap_table(1);
-    ctab.reborrow().get(0).set_sender_hosted(0);
+    let mut capability_descriptors = payload.reborrow().init_cap_table(1);
+    capability_descriptors
+        .reborrow()
+        .get(0)
+        .set_sender_hosted(0);
     Ok(crate::io::serialize_message(&message))
 }
 
@@ -213,15 +223,15 @@ fn build_update_configuration_return(
 ) -> Result<Vec<u8>> {
     let mut message = capnp::message::Builder::new_default();
     let root = message.init_root::<rpc_capnp::message::Builder>();
-    let mut ret = root.init_return();
-    ret.set_answer_id(question);
-    let mut results = ret.init_results();
+    let mut return_message = root.init_return();
+    return_message.set_answer_id(question);
+    let mut results = return_message.init_results();
     let mut payload = results.reborrow();
     {
         let content = payload.reborrow().init_content();
-        let mut results_reader =
+        let mut results_builder =
             content.init_as::<tunnelrpc_capnp::configuration_manager::update_configuration_results::Builder>();
-        let mut response_builder = results_reader.reborrow().init_result();
+        let mut response_builder = results_builder.reborrow().init_result();
         response_builder.set_latest_applied_version(response.latest_applied_version);
         response_builder.set_err(&response.error);
     }
@@ -236,17 +246,17 @@ fn build_register_udp_session_return(
 ) -> Result<Vec<u8>> {
     let mut message = capnp::message::Builder::new_default();
     let root = message.init_root::<rpc_capnp::message::Builder>();
-    let mut ret = root.init_return();
-    ret.set_answer_id(question);
-    let mut results = ret.init_results();
+    let mut return_message = root.init_return();
+    return_message.set_answer_id(question);
+    let mut results = return_message.init_results();
     let mut payload = results.reborrow();
     {
         let content = payload.reborrow().init_content();
-        let mut results_reader =
+        let mut results_builder =
             content
                 .init_as::<tunnelrpc_capnp::session_manager::register_udp_session_results::Builder>(
                 );
-        let mut response_builder = results_reader.reborrow().init_result();
+        let mut response_builder = results_builder.reborrow().init_result();
         response_builder.set_err(&response.error);
         response_builder.set_spans(&response.spans);
     }
@@ -258,9 +268,9 @@ fn build_register_udp_session_return(
 fn build_unregister_udp_session_return(question: u32) -> Result<Vec<u8>> {
     let mut message = capnp::message::Builder::new_default();
     let root = message.init_root::<rpc_capnp::message::Builder>();
-    let mut ret = root.init_return();
-    ret.set_answer_id(question);
-    let mut results = ret.init_results();
+    let mut return_message = root.init_return();
+    return_message.set_answer_id(question);
+    let mut results = return_message.init_results();
     let mut payload = results.reborrow();
     payload
         .reborrow()
@@ -293,7 +303,7 @@ impl ClientHook for DummyHook {
         &self,
         _interface_identifier: u64,
         _method_identifier: u16,
-        _params: Box<dyn ParamsHook>,
+        _parameters: Box<dyn ParamsHook>,
         _results: Box<dyn ResultsHook>,
     ) -> capnp::capability::Promise<(), capnp::Error> {
         unreachable!("dummy hook is never called")

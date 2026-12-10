@@ -1,18 +1,24 @@
-//! TLS configuration for the HTTP/2 edge connection.
+//! Rustls client configuration shared by the HTTP/2 and QUIC (quinn) edge
+//! transports.
 
 use crate::edge::transport::roots;
 use crate::error::Result;
 
-/// Builds a `rustls::ClientConfig` trusting the system store plus the
-/// Cloudflare origin roots, with an optional user CA appended.
-pub(crate) fn tls_client_config(ca_cert_pem: Option<&[u8]>) -> Result<rustls::ClientConfig> {
+/// Builds a `rustls::ClientConfig` trusting the system CA PEM bundle (on
+/// Unix-like systems), bundled Cloudflare origin roots, bundled
+/// `webpki-roots`, and any extra CA.
+pub(crate) fn tls_client_configuration(
+    ca_certificate_pem: Option<&[u8]>,
+) -> Result<rustls::ClientConfig> {
     let mut store = rustls::RootCertStore::empty();
-    for pem in roots::root_pems(ca_cert_pem) {
-        for cert in rustls_pki_types::pem::PemObject::pem_slice_iter(&pem).flatten() {
-            let _ = store.add(cert);
-        }
+    if let Some(system_pem) = roots::system_root_pem() {
+        add_pem_certificates(&mut store, &system_pem);
     }
-    // On systems without /etc/ssl/certs (e.g. macOS, Windows), ensure web PKI roots are available
+    add_pem_certificates(&mut store, roots::CLOUDFLARE_ORIGIN_CA_PEM);
+    if let Some(custom_pem) = ca_certificate_pem {
+        add_pem_certificates(&mut store, custom_pem);
+    }
+    // Always include bundled web PKI roots so verification works on platforms without a system CA PEM bundle.
     #[cfg(any(
         feature = "quick-tunnel",
         feature = "quic-edge-quinn",
@@ -24,4 +30,10 @@ pub(crate) fn tls_client_config(ca_cert_pem: Option<&[u8]>) -> Result<rustls::Cl
     Ok(rustls::ClientConfig::builder()
         .with_root_certificates(store)
         .with_no_client_auth())
+}
+
+fn add_pem_certificates(store: &mut rustls::RootCertStore, pem: &[u8]) {
+    for certificate in rustls_pki_types::pem::PemObject::pem_slice_iter(pem).flatten() {
+        let _ = store.add(certificate);
+    }
 }

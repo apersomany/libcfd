@@ -11,46 +11,47 @@ pub const METHOD_UNREGISTER_CONNECTION: u16 = 1;
 /// Method id of `updateLocalConfiguration`.
 pub const METHOD_UPDATE_LOCAL_CONFIGURATION: u16 = 2;
 
-/// The client's connector identity, sent as `ConnectionOptions.client`.
+/// Connector identity sent as `ConnectionOptions.client`.
 #[derive(Debug, Clone, Default)]
 pub struct ClientInformation {
     /// 16-byte connector UUID.
     pub client_identifier: Vec<u8>,
-    /// Feature flags the connector advertises (e.g. `serialized_headers`).
+    /// Feature flags advertised to the edge (for example, `serialized_headers`).
     pub features: Vec<String>,
-    /// The client version string.
+    /// Client version string (for example, `"0.4.0"`).
     pub version: String,
-    /// The client OS/architecture string.
-    pub arch: String,
+    /// Operating system and architecture string (for example, `"linux/x86_64"`).
+    pub architecture: String,
 }
 
 /// Parameters sent with `registerConnection`.
 #[derive(Debug, Clone, Default)]
 pub struct ConnectionOptions {
-    /// The connector identity advertised to the edge.
+    /// Connector identity advertised to the edge.
     pub client: ClientInformation,
-    /// Raw IP bytes of the local edge-facing address.
+    /// Raw IPv4 (4-byte) or IPv6 (16-byte) bytes sent as `originLocalIp`.
     pub origin_local_ip: Vec<u8>,
     /// Whether to replace an existing connection for the same tunnel.
     pub replace_existing: bool,
-    /// The compression quality to use (0 disables it).
+    /// Compression quality (0 disables compression).
     pub compression_quality: u8,
-    /// How many previous connection attempts this process made.
+    /// Number of prior connection attempts made by this process.
     pub number_previous_attempts: u8,
 }
 
 /// Credentials proving ownership of the tunnel.
 #[derive(Clone, Default)]
-pub struct TunnelAuth {
+pub struct TunnelAuthentication {
     /// The account tag that owns the tunnel.
     pub account_tag: String,
     /// The tunnel secret (sensitive opaque bytes), redacted in `Debug`.
     pub tunnel_secret: Vec<u8>,
 }
 
-impl std::fmt::Debug for TunnelAuth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TunnelAuth")
+impl std::fmt::Debug for TunnelAuthentication {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TunnelAuthentication")
             .field("account_tag", &self.account_tag)
             .field("tunnel_secret", &"[REDACTED]")
             .finish()
@@ -79,12 +80,12 @@ pub struct ConnectionDetails {
     pub tunnel_is_remotely_managed: bool,
 }
 
-/// The `ConnectionResponse` union.
+/// Outcome of a `registerConnection` RPC call.
 #[derive(Debug, Clone)]
 pub enum ConnectionResponse {
-    /// The edge rejected the registration.
+    /// Registration was rejected by the edge.
     Error(ConnectionError),
-    /// The registration succeeded.
+    /// Registration succeeded.
     Details(ConnectionDetails),
 }
 
@@ -110,12 +111,11 @@ impl<S: crate::io::AsyncStream + Unpin> TunnelClient<S> {
     /// Calls `registerConnection` with the tunnel credentials and options.
     pub async fn register_connection(
         &mut self,
-        auth: TunnelAuth,
+        authentication: TunnelAuthentication,
         tunnel_identifier: &[u8],
         connection_index: u8,
         options: &ConnectionOptions,
     ) -> Result<ConnectionResponse> {
-        let auth_ = auth;
         let tunnel_identifier = tunnel_identifier.to_vec();
         let options = options.clone();
         self.rpc
@@ -129,28 +129,28 @@ impl<S: crate::io::AsyncStream + Unpin> TunnelClient<S> {
                         .init_content()
                         .init_as::<tunnelrpc_capnp::registration_server::register_connection_params::Builder>();
                     {
-                        let mut a = parameters.reborrow().init_auth();
-                        a.set_account_tag(&auth_.account_tag);
-                        a.set_tunnel_secret(&auth_.tunnel_secret);
+                        let mut authentication_builder = parameters.reborrow().init_auth();
+                        authentication_builder.set_account_tag(&authentication.account_tag);
+                        authentication_builder.set_tunnel_secret(&authentication.tunnel_secret);
                     }
                     parameters.set_tunnel_id(&tunnel_identifier);
                     parameters.set_conn_index(connection_index);
                     {
-                        let mut o = parameters.reborrow().init_options();
-                        let mut c = o.reborrow().init_client();
-                        c.set_client_id(&options.client.client_identifier);
-                        let mut features = c
+                        let mut options_builder = parameters.reborrow().init_options();
+                        let mut client_builder = options_builder.reborrow().init_client();
+                        client_builder.set_client_id(&options.client.client_identifier);
+                        let mut features = client_builder
                             .reborrow()
                             .init_features(options.client.features.len() as u32);
-                        for (i, f) in options.client.features.iter().enumerate() {
-                            features.set(i as u32, f);
+                        for (index, feature) in options.client.features.iter().enumerate() {
+                            features.set(index as u32, feature);
                         }
-                        c.set_version(&options.client.version);
-                        c.set_arch(&options.client.arch);
-                        o.set_origin_local_ip(&options.origin_local_ip);
-                        o.set_replace_existing(options.replace_existing);
-                        o.set_compression_quality(options.compression_quality);
-                        o.set_num_previous_attempts(options.number_previous_attempts);
+                        client_builder.set_version(&options.client.version);
+                        client_builder.set_arch(&options.client.architecture);
+                        options_builder.set_origin_local_ip(&options.origin_local_ip);
+                        options_builder.set_replace_existing(options.replace_existing);
+                        options_builder.set_compression_quality(options.compression_quality);
+                        options_builder.set_num_previous_attempts(options.number_previous_attempts);
                     }
                     payload.reborrow().init_cap_table(0);
                     Ok(())
@@ -161,20 +161,21 @@ impl<S: crate::io::AsyncStream + Unpin> TunnelClient<S> {
                         .get_content()
                         .get_as::<tunnelrpc_capnp::registration_server::register_connection_results::Reader<'_>>()?;
                     let connection_response = results_reader.reborrow().get_result()?;
-                    match connection_response.reborrow().get_result().which()? {                        tunnelrpc_capnp::connection_response::result::Error(e) => {
-                            let e = e?;
+                    match connection_response.reborrow().get_result().which()? {
+                        tunnelrpc_capnp::connection_response::result::Error(error) => {
+                            let error = error?;
                             Ok(ConnectionResponse::Error(ConnectionError {
-                                cause: e.get_cause()?.to_str()?.to_string(),
-                                retry_after: e.get_retry_after(),
-                                should_retry: e.get_should_retry(),
+                                cause: error.get_cause()?.to_str()?.to_string(),
+                                retry_after: error.get_retry_after(),
+                                should_retry: error.get_should_retry(),
                             }))
                         }
-                        tunnelrpc_capnp::connection_response::result::ConnectionDetails(d) => {
-                            let d = d?;
+                        tunnelrpc_capnp::connection_response::result::ConnectionDetails(details) => {
+                            let details = details?;
                             Ok(ConnectionResponse::Details(ConnectionDetails {
-                                uuid: d.get_uuid()?.to_vec(),
-                                location_name: d.get_location_name()?.to_str()?.to_string(),
-                                tunnel_is_remotely_managed: d
+                                uuid: details.get_uuid()?.to_vec(),
+                                location_name: details.get_location_name()?.to_str()?.to_string(),
+                                tunnel_is_remotely_managed: details
                                     .get_tunnel_is_remotely_managed(),
                             }))
                         }
@@ -184,7 +185,7 @@ impl<S: crate::io::AsyncStream + Unpin> TunnelClient<S> {
             .await
     }
 
-    /// Calls `unregisterConnection` for the current connection.
+    /// Tells the edge to stop routing traffic to this connection via `unregisterConnection`.
     pub async fn unregister_connection(&mut self) -> Result<()> {
         self.rpc
             .call(
@@ -204,8 +205,8 @@ impl<S: crate::io::AsyncStream + Unpin> TunnelClient<S> {
             .await
     }
 
-    /// Pushes the local configuration to the edge via
-    /// `updateLocalConfiguration` (for locally-managed tunnels).
+    /// Pushes local configuration to the edge via `updateLocalConfiguration`
+    /// for locally managed tunnels.
     pub async fn update_local_configuration(&mut self, configuration: &[u8]) -> Result<()> {
         let configuration = configuration.to_vec();
         self.rpc
@@ -240,21 +241,20 @@ impl<S: crate::io::AsyncStream + Unpin> TunnelClient<S> {
     }
 }
 
-/// Convenience: `ConnectionResponse` with `should_retry` mapped to a typed
-/// result so callers can distinguish retryable failures without parsing
-/// strings.
 impl ConnectionResponse {
-    /// Converts the response into a typed registration result.
+    /// Converts the response into a typed result, mapping `should_retry` to
+    /// [`RegistrationFailure`] so callers do not have to parse error strings.
     pub fn into_result(self) -> std::result::Result<ConnectionDetails, RegistrationFailure> {
         match self {
-            Self::Details(d) => Ok(d),
-            Self::Error(e) => Err(RegistrationFailure::from(e)),
+            Self::Details(details) => Ok(details),
+            Self::Error(error) => Err(RegistrationFailure::from(error)),
         }
     }
 }
 
 /// A typed registration failure, split by retryability.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum RegistrationFailure {
     /// The edge asked us to retry after a delay.
     Retryable {
@@ -268,28 +268,28 @@ pub enum RegistrationFailure {
 }
 
 impl From<ConnectionError> for RegistrationFailure {
-    fn from(e: ConnectionError) -> Self {
-        if e.should_retry {
+    fn from(error: ConnectionError) -> Self {
+        if error.should_retry {
             Self::Retryable {
-                cause: e.cause,
-                retry_after: e.retry_after,
+                cause: error.cause,
+                retry_after: error.retry_after,
             }
         } else {
-            Self::Permanent(e.cause)
+            Self::Permanent(error.cause)
         }
     }
 }
 
 impl std::fmt::Display for RegistrationFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Retryable { cause, retry_after } => {
                 write!(
-                    f,
+                    formatter,
                     "retryable registration failure ({cause}, retry after {retry_after}ns)"
                 )
             }
-            Self::Permanent(cause) => write!(f, "permanent registration failure: {cause}"),
+            Self::Permanent(cause) => write!(formatter, "permanent registration failure: {cause}"),
         }
     }
 }

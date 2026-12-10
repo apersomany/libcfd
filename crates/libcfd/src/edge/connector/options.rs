@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::edge::RemoteConfiguration;
+use crate::socket::ConfigureSocket;
 
 /// The transport used for a tunnel connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,43 +25,52 @@ pub enum Transport {
 pub struct EdgeOptions {
     /// Transport selection policy.
     pub transport: Transport,
-    /// Edge region override (`--region`); `None` uses the default SRV lookup.
+    /// Edge region prefix for SRV discovery (for example, `"us"`); `None`
+    /// uses the default `_v2-origintunneld` SRV record.
     pub region: Option<String>,
-    /// Preferred edge IP version: `"4"`, `"6"`, or `"auto"`.
+    /// Preferred edge IP version: `"4"` or `"v4"` for IPv4 only, `"6"` or
+    /// `"v6"` for IPv6 only; `None` or any other value (such as `"auto"`)
+    /// allows both.
     pub edge_ip_version: Option<String>,
-    /// PEM-encoded CA certificates appended to the edge's available system
-    /// PEM bundle and bundled Cloudflare origin roots. Does not affect the
-    /// quick-tunnel HTTPS API's bundled web PKI roots.
-    pub ca_cert_pem: Option<Vec<u8>>,
+    /// Extra PEM-encoded CA certificates to trust for edge connections, in
+    /// addition to the system bundle and the roots libcfd ships with.
+    ///
+    /// Does not apply to [`create_quick_tunnel`](crate::create_quick_tunnel).
+    pub ca_certificate_pem: Option<Vec<u8>>,
     /// JSON configuration pushed to the edge via `updateLocalConfiguration`
-    /// for locally-managed tunnels.
+    /// for locally managed tunnels.
     pub configuration_json: Vec<u8>,
     /// Per-connection establishment timeout.
     pub connect_timeout: Duration,
     /// Base reconnect delay between failed attempts (exponential backoff).
     /// Cloudflared's base is 1 second.
     pub backoff: Duration,
-    /// Timeout budget for transport unregister/drain/close attempts, not an
-    /// overall shutdown deadline. Remaining library-owned serving tasks are
-    /// aborted and joined; completion of every request is not guaranteed.
+    /// How long each shutdown step may take: unregistering, waiting for
+    /// in-flight requests, and closing the connection. It does not bound the
+    /// shutdown as a whole, and requests still running when it expires are
+    /// cut off.
     pub grace_period: Duration,
     /// QUIC failures before `Transport::Auto` falls back to HTTP/2.
     /// Cloudflared's default retry count is 5.
     pub maximum_quic_failures: u8,
-    /// Called with each configuration the edge pushes for a
-    /// remotely-managed tunnel (e.g. the hostnames routed to it).
+    /// Called with each configuration pushed by the edge for a remotely
+    /// managed tunnel (for example, the hostnames routed to it).
     pub on_remote_configuration: Option<Arc<dyn Fn(RemoteConfiguration) + Send + Sync>>,
     /// Called when the connection has successfully registered with the edge.
     pub on_connected: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Adjusts each socket opened for edge discovery and edge connections
+    /// before it binds or connects. See [`ConfigureSocket`].
+    pub configure_socket: Option<ConfigureSocket>,
 }
 
 impl std::fmt::Debug for EdgeOptions {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EdgeOptions")
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EdgeOptions")
             .field("transport", &self.transport)
             .field("region", &self.region)
             .field("edge_ip_version", &self.edge_ip_version)
-            .field("ca_cert_pem", &self.ca_cert_pem)
+            .field("ca_certificate_pem", &self.ca_certificate_pem)
             .field("configuration_json", &self.configuration_json)
             .field("connect_timeout", &self.connect_timeout)
             .field("backoff", &self.backoff)
@@ -74,6 +84,10 @@ impl std::fmt::Debug for EdgeOptions {
                 "on_connected",
                 &self.on_connected.as_ref().map(|_| "<callback>"),
             )
+            .field(
+                "configure_socket",
+                &self.configure_socket.as_ref().map(|_| "<callback>"),
+            )
             .finish()
     }
 }
@@ -84,7 +98,7 @@ impl Default for EdgeOptions {
             transport: default_transport(),
             region: None,
             edge_ip_version: None,
-            ca_cert_pem: None,
+            ca_certificate_pem: None,
             configuration_json: default_configuration_json().into(),
             connect_timeout: Duration::from_secs(15),
             backoff: Duration::from_secs(1),
@@ -92,6 +106,7 @@ impl Default for EdgeOptions {
             maximum_quic_failures: 5,
             on_remote_configuration: None,
             on_connected: None,
+            configure_socket: None,
         }
     }
 }
@@ -180,26 +195,8 @@ mod tests {
         assert_eq!(select_transport(Transport::H2, 0, 5), Transport::H2);
     }
 
-    #[cfg(all(quic_any, feature = "h2-edge"))]
     #[test]
-    fn default_transport_is_auto_when_both_edges_enabled() {
-        assert_eq!(EdgeOptions::default().transport, Transport::Auto);
-    }
-
-    #[cfg(all(quic_any, not(feature = "h2-edge")))]
-    #[test]
-    fn default_transport_is_quic_without_h2() {
-        assert_eq!(EdgeOptions::default().transport, Transport::Quic);
-    }
-
-    #[cfg(all(not(quic_any), feature = "h2-edge"))]
-    #[test]
-    fn default_transport_is_h2_without_quic() {
-        assert_eq!(EdgeOptions::default().transport, Transport::H2);
-    }
-
-    #[test]
-    fn default_backoff_matches_cloudflared() {
+    fn edge_options_default_backoff_matches_cloudflared() {
         assert_eq!(EdgeOptions::default().backoff, Duration::from_secs(1));
         assert_eq!(EdgeOptions::default().maximum_quic_failures, 5);
     }

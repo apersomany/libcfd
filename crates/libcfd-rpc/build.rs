@@ -18,7 +18,8 @@ fn generated_names() -> [String; 3] {
 fn main() {
     println!("cargo:rerun-if-changed=schemas");
     println!("cargo:rerun-if-changed=pregenerated");
-    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
+    let output_directory =
+        PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
 
     if capnp_compiler_available() {
         for schema in SCHEMAS {
@@ -31,17 +32,23 @@ fn main() {
         }
         if std::env::var_os("LIBCFD_UPDATE_PREGENERATED").is_some() {
             for file in generated_names() {
-                std::fs::copy(out_dir.join(&file), Path::new("pregenerated").join(&file))
-                    .expect("failed to refresh pregenerated file");
+                std::fs::copy(
+                    output_directory.join(&file),
+                    Path::new("pregenerated").join(&file),
+                )
+                .expect("failed to refresh pregenerated file");
             }
         } else {
-            check_fresh(&out_dir);
+            check_fresh(&output_directory);
         }
     } else {
-        // No capnp compiler: fall back to the committed generated code so
-        // consumers never need to install capnproto to build this crate.
+        // Fall back to committed bindings when the capnp compiler is absent.
         for file in generated_names() {
-            std::fs::copy(Path::new("pregenerated").join(&file), out_dir.join(&file)).expect(
+            std::fs::copy(
+                Path::new("pregenerated").join(&file),
+                output_directory.join(&file),
+            )
+            .expect(
                 "failed to copy pregenerated file; build once in a checkout with the \
                  `capnp` compiler installed to regenerate crates/libcfd-rpc/pregenerated",
             );
@@ -57,9 +64,9 @@ fn capnp_compiler_available() -> bool {
         .unwrap_or(false)
 }
 
-fn check_fresh(out_dir: &Path) {
+fn check_fresh(output_directory: &Path) {
     for file in generated_names() {
-        let generated = std::fs::read(out_dir.join(&file)).expect("generated file");
+        let generated = std::fs::read(output_directory.join(&file)).expect("generated file");
         let committed =
             std::fs::read(Path::new("pregenerated").join(&file)).expect("pregenerated file");
         if generated != committed {

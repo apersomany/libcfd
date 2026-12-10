@@ -1,35 +1,25 @@
 use thiserror::Error;
 
-/// Errors surfaced by the libcfd public API.
-///
-/// The crate-level error composes the per-level `tunnel::Error`,
-/// `edge::Error`, and `origin::Error` types; match on the inner variant
-/// to handle a specific failure.
+/// Top-level error wrapping `tunnel::Error`, `edge::Error`, and
+/// [`origin::Error`](crate::origin::Error).
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
-    /// A tunnel identity or the quick tunnel HTTP API failed.
+    /// Tunnel identity or quick tunnel HTTP API failure.
     #[cfg(any_tunnel)]
     #[error(transparent)]
     Tunnel(#[from] crate::tunnel::Error),
-    /// Edge discovery, connection, registration, or serving failed.
-    #[cfg(edge_conn)]
+    /// Edge discovery, connection, registration, or serving failure.
+    #[cfg(edge_connection)]
     #[error(transparent)]
     Edge(#[from] crate::edge::Error),
-    /// An origin handler or its byte stream failed.
+    /// Origin handler or byte stream failure.
     #[error(transparent)]
     Origin(#[from] crate::origin::Error),
 }
 
-/// Maps a bare string to an origin-handler failure, so handlers can write
-/// `Err("message".into())`.
-impl From<String> for Error {
-    fn from(message: String) -> Self {
-        Self::Origin(crate::origin::Error::Handler(message))
-    }
-}
-
 /// I/O failures in the edge path surface as `Error::Edge(edge::Error::Io)`.
-#[cfg(edge_conn)]
+#[cfg(edge_connection)]
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
         Self::Edge(error.into())
@@ -38,30 +28,9 @@ impl From<std::io::Error> for Error {
 
 /// RPC failures on the control stream surface as
 /// `Error::Edge(edge::Error::Control)`.
-#[cfg(edge_conn)]
+#[cfg(edge_connection)]
 impl From<libcfd_rpc::RpcError> for Error {
     fn from(error: libcfd_rpc::RpcError) -> Self {
-        Self::Edge(error.into())
-    }
-}
-
-#[cfg(feature = "quic-edge-quiche")]
-impl From<boring::error::ErrorStack> for Error {
-    fn from(error: boring::error::ErrorStack) -> Self {
-        Self::Edge(error.into())
-    }
-}
-
-#[cfg(h2_any)]
-impl From<h2::Error> for Error {
-    fn from(error: h2::Error) -> Self {
-        Self::Edge(error.into())
-    }
-}
-
-#[cfg(feature = "quic-edge-quiche")]
-impl From<quiche::Error> for Error {
-    fn from(error: quiche::Error) -> Self {
         Self::Edge(error.into())
     }
 }
@@ -72,7 +41,7 @@ impl Error {
     /// Whether retrying this error is pointless (the edge will keep
     /// rejecting the tunnel), mirroring cloudflared's permanent-vs-retryable
     /// registration split.
-    #[cfg(edge_conn)]
+    #[cfg(edge_connection)]
     pub(crate) fn is_permanent(&self) -> bool {
         matches!(
             self,
@@ -109,7 +78,7 @@ impl Error {
         ))
     }
 
-    #[cfg(edge_conn)]
+    #[cfg(edge_connection)]
     pub(crate) fn edge_discovery(message: impl Into<String>) -> Self {
         Self::Edge(crate::edge::Error::EdgeDiscovery(message.into()))
     }
@@ -119,12 +88,17 @@ impl Error {
         Self::Edge(crate::edge::Error::Quic(message.into()))
     }
 
-    #[cfg(edge_conn)]
+    #[cfg(all(quic_any, quic_quiche))]
+    pub(crate) fn tls(message: impl Into<String>) -> Self {
+        Self::Edge(crate::edge::Error::Tls(message.into()))
+    }
+
+    #[cfg(edge_connection)]
     pub(crate) fn registration(failure: libcfd_rpc::tunnel::RegistrationFailure) -> Self {
         Self::Edge(crate::edge::Error::Registration(failure))
     }
 
-    #[cfg(edge_conn)]
+    #[cfg(edge_connection)]
     pub(crate) fn duplicate_connection(cause: impl Into<String>) -> Self {
         Self::Edge(crate::edge::Error::DuplicateConnection(cause.into()))
     }
@@ -168,7 +142,7 @@ mod tests {
         errors.push(Error::Tunnel(
             crate::tunnel::Error::InvalidTunnelIdentifier("not a uuid".into()),
         ));
-        #[cfg(edge_conn)]
+        #[cfg(edge_connection)]
         errors.extend([
             Error::Edge(crate::edge::Error::EdgeDiscovery("no srv records".into())),
             Error::Edge(crate::edge::Error::Registration(
@@ -196,7 +170,7 @@ mod tests {
         }
     }
 
-    #[cfg(edge_conn)]
+    #[cfg(edge_connection)]
     #[test]
     fn registration_failure_classifies_permanent() {
         let retryable = libcfd_rpc::tunnel::RegistrationFailure::Retryable {
