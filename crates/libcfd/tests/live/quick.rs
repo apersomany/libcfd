@@ -5,11 +5,10 @@
 //! for opt-in live-test instructions, filters, feature selection, and
 //! prerequisites.
 //!
-//! Credentials are cached in `tests/state/quick_tunnel.json` (gitignored)
-//! and reused across runs; a cached tunnel that fails to serve is replaced
-//! once. The secret is never printed or logged. Live tests must run with a
-//! single test thread (`--test-threads=1`) because they reuse one tunnel
-//! identity.
+//! All tests share one cached quick tunnel, which is replaced only when the
+//! edge rejects it; see `support::state` for where it lives. The secret is
+//! never printed or logged. Live tests must run with a single test thread
+//! (`--test-threads=1`) because they reuse one tunnel identity.
 
 #![cfg(feature = "quick-tunnel")]
 

@@ -1,20 +1,25 @@
 //! Tunnel state for the live tests.
 //!
-//! Quick-tunnel credentials are cached in `tests/state/quick_tunnel.json`
-//! and reused until they stop resolving. Named-tunnel tokens are normalized
-//! into `tests/state/named_tunnel.json` so the file-loader path is
-//! exercised. Every live run holds an exclusive lock over
-//! `tests/state/.live.lock` so concurrent test processes cannot create or
-//! register duplicate tunnels.
+//! State lives outside the checkout, in `$LIBCFD_LIVE_STATE` or else
+//! `$XDG_CACHE_HOME/libcfd/live` (`~/.cache/libcfd/live`), so every checkout
+//! and worktree shares one quick tunnel and one lock. The directory holds
+//! real secrets and is created owner-only.
 //!
-//! Secrets are never printed or logged: only hostnames and account tags are
-//! traced.
+//! - `quick_tunnel.json`: the cached quick tunnel, reused until the edge
+//!   rejects it. Set `LIBCFD_LIVE_FRESH=1` to replace it once per run.
+//! - `quick_tunnel_cooldown`: written when the quick tunnel API rate-limits
+//!   us, so later tests fail fast instead of asking again.
+//! - `named_tunnel.json`: the `NAMED_TUNNEL_TOKEN` tunnel, written as a
+//!   credentials file so the file-loader path is exercised.
+//! - `.live.lock`: held for every tunnel run, so concurrent test processes
+//!   never create or register the same tunnel twice.
+//!
+//! Secrets are never printed or logged: only hostnames are traced.
 
 use std::io;
-#[cfg(feature = "named-tunnel")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(feature = "quick-tunnel")]
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "quick-tunnel")]
 use libcfd::{QuickTunnel, QuickTunnelOptions, create_quick_tunnel};
@@ -22,19 +27,31 @@ use libcfd::{QuickTunnel, QuickTunnelOptions, create_quick_tunnel};
 #[cfg(feature = "quick-tunnel")]
 use super::{DNS_WAIT, POLL_INTERVAL};
 
-/// The state directory at the workspace root, resolved from the crate root.
-const STATE_DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/state");
+/// How long to stop creating quick tunnels after the API rate-limits us.
 #[cfg(feature = "quick-tunnel")]
-const QUICK_FILE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../tests/state/quick_tunnel.json"
-);
-#[cfg(feature = "named-tunnel")]
-const NAMED_FILE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../tests/state/named_tunnel.json"
-);
-const LOCK_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/state/.live.lock");
+const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+
+fn state_directory() -> PathBuf {
+    if let Some(directory) = std::env::var_os("LIBCFD_LIVE_STATE") {
+        return PathBuf::from(directory);
+    }
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .expect("set LIBCFD_LIVE_STATE, XDG_CACHE_HOME or HOME for the live-test state");
+    cache.join("libcfd").join("live")
+}
+
+fn state_file(name: &str) -> io::Result<PathBuf> {
+    let directory = state_directory();
+    std::fs::create_dir_all(&directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(directory.join(name))
+}
 
 /// An exclusive advisory lock over the live state, held for the duration of
 /// a tunnel run so concurrent test processes (or threads) cannot race to
@@ -45,13 +62,12 @@ pub struct StateLock {
 
 impl StateLock {
     pub fn acquire() -> io::Result<Self> {
-        std::fs::create_dir_all(STATE_DIRECTORY)?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(LOCK_FILE)?;
+            .open(state_file(".live.lock")?)?;
         fs2::FileExt::lock_exclusive(&file)?;
         Ok(Self { file })
     }
@@ -153,9 +169,9 @@ async fn wait_for_resolution(hostname: &str) -> bool {
 
 /// Writes bytes through a temporary file followed by an atomic rename, with
 /// owner-only permissions on Unix.
-pub(crate) fn atomic_write(path: &str, bytes: &[u8]) -> io::Result<()> {
-    std::fs::create_dir_all(STATE_DIRECTORY)?;
-    let temporary_path = format!("{path}.tmp");
+fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut temporary_path = path.as_os_str().to_owned();
+    temporary_path.push(".tmp");
     std::fs::write(&temporary_path, bytes)?;
     #[cfg(unix)]
     {
@@ -173,8 +189,18 @@ pub struct QuickTunnelSession {
 }
 
 #[cfg(feature = "quick-tunnel")]
+fn quick_tunnel_file() -> PathBuf {
+    state_file("quick_tunnel.json").expect("create live-test state directory")
+}
+
+#[cfg(feature = "quick-tunnel")]
+fn cooldown_file() -> PathBuf {
+    state_file("quick_tunnel_cooldown").expect("create live-test state directory")
+}
+
+#[cfg(feature = "quick-tunnel")]
 fn load_quick_tunnel() -> Option<QuickTunnel> {
-    let bytes = std::fs::read(QUICK_FILE).ok()?;
+    let bytes = std::fs::read(quick_tunnel_file()).ok()?;
     let tunnel: QuickTunnel = serde_json::from_slice(&bytes).ok()?;
     if tunnel.tunnel_identifier.is_empty()
         || tunnel.hostname.is_empty()
@@ -191,32 +217,83 @@ fn load_quick_tunnel() -> Option<QuickTunnel> {
 #[cfg(feature = "quick-tunnel")]
 fn save_quick_tunnel(tunnel: &QuickTunnel) {
     let json = serde_json::to_vec_pretty(tunnel).expect("serialize quick tunnel credentials");
-    atomic_write(QUICK_FILE, &json).expect("write quick tunnel credentials");
+    atomic_write(&quick_tunnel_file(), &json).expect("write quick tunnel credentials");
 }
 
 #[cfg(feature = "quick-tunnel")]
+fn unix_seconds_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after 1970")
+        .as_secs()
+}
+
+/// Seconds left before the quick tunnel API may be asked again.
+#[cfg(feature = "quick-tunnel")]
+fn cooldown_remaining() -> Option<u64> {
+    let until: u64 = std::fs::read_to_string(cooldown_file())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    until
+        .checked_sub(unix_seconds_now())
+        .filter(|&left| left > 0)
+}
+
+#[cfg(feature = "quick-tunnel")]
+fn start_cooldown() {
+    let until = unix_seconds_now() + RATE_LIMIT_COOLDOWN.as_secs();
+    atomic_write(&cooldown_file(), until.to_string().as_bytes())
+        .expect("write quick tunnel cooldown");
+}
+
+/// Whether this process should discard the cached tunnel: true for the first
+/// call only when `LIBCFD_LIVE_FRESH` is set.
+#[cfg(feature = "quick-tunnel")]
+fn fresh_tunnel_requested() -> bool {
+    static REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    std::env::var_os("LIBCFD_LIVE_FRESH").is_some_and(|value| !value.is_empty() && value != "0")
+        && REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Returns the cached quick tunnel, or creates and caches one. The cache is
+/// trusted until the edge rejects the tunnel; see [`invalidate_quick`].
+#[cfg(feature = "quick-tunnel")]
 pub async fn quick_tunnel() -> QuickTunnelSession {
     let lock = StateLock::acquire().expect("acquire live state lock");
-    if let Some(tunnel) = load_quick_tunnel() {
-        tracing::info!(hostname = %tunnel.hostname, "checking cached quick tunnel");
-        if wait_for_resolution(&tunnel.hostname).await {
-            tracing::info!(hostname = %tunnel.hostname, "reusing cached quick tunnel credentials");
-            return QuickTunnelSession {
-                tunnel,
-                cached: true,
-                _lock: lock,
-            };
-        }
-        tracing::warn!(hostname = %tunnel.hostname, "cached quick tunnel no longer resolves; discarding");
-        std::fs::remove_file(QUICK_FILE).ok();
+    if fresh_tunnel_requested() {
+        tracing::info!("LIBCFD_LIVE_FRESH is set; replacing the cached quick tunnel");
+        invalidate_quick();
     }
-    tracing::info!("no usable quick tunnel credentials; creating one");
-    let tunnel = create_quick_tunnel(&QuickTunnelOptions::default())
-        .await
-        .expect("quick tunnel API should create a tunnel");
+    if let Some(tunnel) = load_quick_tunnel() {
+        tracing::info!(hostname = %tunnel.hostname, "reusing cached quick tunnel");
+        return QuickTunnelSession {
+            tunnel,
+            cached: true,
+            _lock: lock,
+        };
+    }
+    if let Some(seconds) = cooldown_remaining() {
+        panic!(
+            "the quick tunnel API rate-limited this machine; not asking again for {seconds}s \
+             (delete {} to retry now)",
+            cooldown_file().display()
+        );
+    }
+    tracing::info!("no cached quick tunnel; creating one");
+    let tunnel = match create_quick_tunnel(&QuickTunnelOptions::default()).await {
+        Ok(tunnel) => tunnel,
+        Err(error) => {
+            if error.to_string().contains("status 429") {
+                start_cooldown();
+            }
+            panic!("quick tunnel API should create a tunnel: {error}");
+        }
+    };
     save_quick_tunnel(&tunnel);
     let resolves = wait_for_resolution(&tunnel.hostname).await;
-    tracing::info!(hostname = %tunnel.hostname, resolves, "created and saved quick tunnel credentials");
+    tracing::info!(hostname = %tunnel.hostname, resolves, "created and cached a quick tunnel");
     QuickTunnelSession {
         tunnel,
         cached: false,
@@ -224,9 +301,11 @@ pub async fn quick_tunnel() -> QuickTunnelSession {
     }
 }
 
+/// Discards the cached quick tunnel. Call this only when the edge has
+/// rejected it: a tunnel that merely could not connect is still valid.
 #[cfg(feature = "quick-tunnel")]
 pub fn invalidate_quick() {
-    std::fs::remove_file(QUICK_FILE).ok();
+    std::fs::remove_file(quick_tunnel_file()).ok();
 }
 
 #[cfg(feature = "named-tunnel")]
@@ -243,7 +322,8 @@ pub fn named_tunnel_from_token() -> libcfd::NamedTunnel {
 
 #[cfg(feature = "named-tunnel")]
 pub fn write_named_credentials(tunnel: &libcfd::NamedTunnel) -> PathBuf {
+    let path = state_file("named_tunnel.json").expect("create live-test state directory");
     let json = serde_json::to_vec_pretty(tunnel).expect("serialize named tunnel credentials");
-    atomic_write(NAMED_FILE, &json).expect("write named tunnel credentials");
-    PathBuf::from(NAMED_FILE)
+    atomic_write(&path, &json).expect("write named tunnel credentials");
+    path
 }

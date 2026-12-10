@@ -2,15 +2,19 @@
 //! public hostname, and shut down with a bounded wait.
 //!
 //! Every run holds the exclusive live-state lock, so concurrent test
-//! processes or threads never register the same tunnel twice. A failed run
-//! against a cached quick tunnel invalidates the cache and retries once
-//! with a freshly created tunnel. Shutdown awaits the connector's unregister,
-//! drain, and connection/serving task cleanup within `SHUTDOWN_TIMEOUT`,
-//! though completion of every in-flight request is not guaranteed.
+//! processes or threads never register the same tunnel twice. A run waits
+//! for its first edge connection before talking to the public hostname, so
+//! an unreachable edge fails fast with its own message. When the edge
+//! rejects a cached quick tunnel, the cache is discarded and the test retries
+//! once with a new tunnel; any other failure keeps the cache. Shutdown
+//! awaits the connector's unregister, drain, and connection/serving task
+//! cleanup within `SHUTDOWN_TIMEOUT`, though completion of every in-flight
+//! request is not guaranteed.
 
 use std::sync::Arc;
 #[cfg(feature = "named-tunnel")]
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "named-tunnel")]
@@ -27,12 +31,22 @@ use super::origins::WebSocketEchoOrigin;
 use super::state::StateLock;
 #[cfg(feature = "quick-tunnel")]
 use super::state::quick_tunnel;
-use super::{POLL_INTERVAL, POLL_TIMEOUT, SHUTDOWN_TIMEOUT};
+use super::{CONNECT_WAIT, POLL_INTERVAL, POLL_TIMEOUT, SHUTDOWN_TIMEOUT};
 
 /// A running tunnel task plus its shutdown signal.
 pub struct TunnelRun {
     task: tokio::task::JoinHandle<Result<(), libcfd::Error>>,
     shutdown: oneshot::Sender<()>,
+    connected: Arc<AtomicBool>,
+}
+
+/// Why a tunnel run failed, as seen at shutdown.
+pub struct RunFailure {
+    message: String,
+    /// The edge refused to register the tunnel before it ever connected.
+    /// Only the quick-tunnel cache acts on it.
+    #[cfg_attr(not(feature = "quick-tunnel"), allow(dead_code))]
+    tunnel_rejected: bool,
 }
 
 /// Starts a tunnel run on a new task. The caller must shut it down with
@@ -43,12 +57,18 @@ pub fn start(
     transport: Transport,
     on_remote_configuration: Option<Arc<dyn Fn(RemoteConfiguration) + Send + Sync>>,
 ) -> TunnelRun {
+    let connected = Arc::new(AtomicBool::new(false));
+    let on_connected = {
+        let connected = connected.clone();
+        Arc::new(move || connected.store(true, Ordering::SeqCst))
+    };
     let options = EdgeOptions {
         transport,
         connect_timeout: Duration::from_secs(30),
         grace_period: Duration::from_secs(60),
         backoff: Duration::from_secs(1),
         on_remote_configuration,
+        on_connected: Some(on_connected),
         ..EdgeOptions::default()
     };
     let connector = EdgeConnector::new(options);
@@ -60,7 +80,26 @@ pub fn start(
     TunnelRun {
         task,
         shutdown: shutdown_tx,
+        connected,
     }
+}
+
+/// Waits for the run's first edge connection.
+async fn wait_connected(run: &TunnelRun) -> Result<(), String> {
+    let deadline = Instant::now() + CONNECT_WAIT;
+    while !run.connected.load(Ordering::SeqCst) {
+        if run.task.is_finished() {
+            return Err("tunnel run ended before connecting to the edge".to_string());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "no edge connection within {CONNECT_WAIT:?}; check that this network allows \
+                 UDP and TCP port 7844 to the Cloudflare edge"
+            ));
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -112,26 +151,37 @@ async fn poll_public(
 
 /// Sends shutdown and waits for the connector task (including its transport
 /// unregister, drain, and library-owned task cleanup) within `SHUTDOWN_TIMEOUT`.
-async fn shutdown_bounded(mut run: TunnelRun) -> Result<(), String> {
+async fn shutdown_bounded(mut run: TunnelRun) -> Result<(), RunFailure> {
     let _ = run.shutdown.send(());
+    let failure = |message: String| RunFailure {
+        message,
+        tunnel_rejected: false,
+    };
     match tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut run.task).await {
         Ok(Ok(Ok(()))) => Ok(()),
-        Ok(Ok(Err(error))) => Err(format!("tunnel run failed during shutdown: {error}")),
-        Ok(Err(error)) => Err(format!("tunnel run task panicked: {error}")),
+        Ok(Ok(Err(error))) => Err(RunFailure {
+            tunnel_rejected: !run.connected.load(Ordering::SeqCst)
+                && matches!(
+                    error,
+                    libcfd::Error::Edge(libcfd::edge::Error::Registration(_))
+                ),
+            message: format!("tunnel run failed: {error}"),
+        }),
+        Ok(Err(error)) => Err(failure(format!("tunnel run task panicked: {error}"))),
         Err(_) => {
             run.task.abort();
             let _ = run.task.await;
-            Err(format!(
+            Err(failure(format!(
                 "tunnel did not shut down within {SHUTDOWN_TIMEOUT:?}"
-            ))
+            )))
         }
     }
 }
 
 #[cfg(feature = "named-tunnel")]
 async fn shutdown_after_error(run: TunnelRun, original: String) -> String {
-    if let Err(shutdown_error) = shutdown_bounded(run).await {
-        tracing::warn!("shutdown also failed after test error: {shutdown_error}");
+    if let Err(failure) = shutdown_bounded(run).await {
+        tracing::warn!("shutdown also failed after test error: {}", failure.message);
     }
     original
 }
@@ -166,19 +216,19 @@ where
 #[cfg(feature = "quick-tunnel")]
 fn finish_quick_attempt<T>(
     result: Result<T, String>,
-    shutdown: Result<(), String>,
+    shutdown: Result<(), RunFailure>,
     cached: bool,
     hostname: &str,
 ) -> Result<QuickAttempt<T>, String> {
     match (result, shutdown) {
         (Ok(value), Ok(())) => Ok(QuickAttempt::Success(value)),
-        (Err(error), Ok(())) if cached => {
-            tracing::warn!(%hostname, "cached quick tunnel failed: {error}; one fresh tunnel will be created");
+        (_, Err(failure)) if failure.tunnel_rejected && cached => {
+            tracing::warn!(%hostname, "the edge rejected the cached quick tunnel: {}; creating a new one", failure.message);
             super::state::invalidate_quick();
-            Ok(QuickAttempt::StaleRetry(error))
+            Ok(QuickAttempt::StaleRetry(failure.message))
         }
         (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
+        (Ok(_), Err(failure)) => Err(failure.message),
     }
 }
 
@@ -198,7 +248,10 @@ async fn attempt_quick_http(
         None,
     );
     let expected = format!("{label}:{path}");
-    let polled = poll_public(&run, &hostname, path, &expected).await;
+    let polled = match wait_connected(&run).await {
+        Ok(()) => poll_public(&run, &hostname, path, &expected).await,
+        Err(error) => Err(error),
+    };
     let served = handler.served();
     let shutdown = shutdown_bounded(run).await;
     match finish_quick_attempt(polled, shutdown, session.cached, &hostname)? {
@@ -237,7 +290,10 @@ async fn attempt_quick_websocket(
         transport,
         None,
     );
-    let websocket_result = super::websocket::websocket_echo_round_trip(&hostname, "/ws").await;
+    let websocket_result = match wait_connected(&run).await {
+        Ok(()) => super::websocket::websocket_echo_round_trip(&hostname, "/ws").await,
+        Err(error) => Err(error),
+    };
     let shutdown = shutdown_bounded(run).await;
     let outcome = finish_quick_attempt(websocket_result, shutdown, session.cached, &hostname)?;
     if matches!(outcome, QuickAttempt::Success(())) {
@@ -356,6 +412,9 @@ pub async fn named_http_live_test(transport: Transport, label: &'static str) -> 
         transport,
         Some(hostnames.callback()),
     );
+    if let Err(error) = wait_connected(&run).await {
+        return Err(shutdown_after_error(run, error).await);
+    }
     let hostname = match hostnames.first_hostname(&run).await {
         Ok(hostname) => hostname,
         Err(error) => return Err(shutdown_after_error(run, error).await),
@@ -376,7 +435,7 @@ pub async fn named_http_live_test(transport: Transport, label: &'static str) -> 
             Ok(())
         }
         (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
+        (Ok(_), Err(failure)) => Err(failure.message),
     }
 }
 
@@ -393,6 +452,9 @@ pub async fn named_websocket_live_test(
         transport,
         Some(hostnames.callback()),
     );
+    if let Err(error) = wait_connected(&run).await {
+        return Err(shutdown_after_error(run, error).await);
+    }
     let hostname = match hostnames.first_hostname(&run).await {
         Ok(hostname) => hostname,
         Err(error) => return Err(shutdown_after_error(run, error).await),
@@ -408,7 +470,7 @@ pub async fn named_websocket_live_test(
             "{error} (the routed hostname {hostname} must serve websockets; configure a \
              websocket-capable route for this tunnel)"
         )),
-        (Ok(_), Err(error)) => Err(error),
+        (Ok(_), Err(failure)) => Err(failure.message),
     }
 }
 
@@ -425,6 +487,9 @@ pub async fn named_tcp_live_test(transport: Transport, label: &'static str) -> R
         transport,
         Some(hostnames.callback()),
     );
+    if let Err(error) = wait_connected(&run).await {
+        return Err(shutdown_after_error(run, error).await);
+    }
     if let Err(error) = hostnames.first_hostname(&run).await {
         return Err(shutdown_after_error(run, error).await);
     }
@@ -448,6 +513,6 @@ pub async fn named_tcp_live_test(transport: Transport, label: &'static str) -> R
             "{error} (the tcp route {hostname} must accept websocket connections carrying raw \
              tcp bytes)"
         )),
-        (Ok(_), Err(error)) => Err(error),
+        (Ok(_), Err(failure)) => Err(failure.message),
     }
 }

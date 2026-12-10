@@ -3,8 +3,8 @@
 /// Minimal HTTPS client used to verify public tunnel hostnames.
 pub mod http;
 
-/// Tunnel state: cached quick-tunnel credentials, named-tunnel token
-/// normalization, and the lock that serializes live tunnel runs.
+/// Tunnel state shared by every checkout: the cached quick tunnel, the
+/// rate-limit cooldown, named-tunnel credentials, and the run lock.
 pub mod state;
 
 /// Origin handlers used by the live tests.
@@ -28,6 +28,8 @@ pub fn initialize_logging() {
 
 /// How long to keep polling a public hostname for the origin response.
 pub const POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// How long to wait for a tunnel run's first edge connection.
+pub const CONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long to wait for a freshly created quick tunnel's hostname to resolve.
 #[cfg(feature = "quick-tunnel")]
 pub const DNS_WAIT: std::time::Duration = std::time::Duration::from_secs(90);

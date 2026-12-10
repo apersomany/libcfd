@@ -61,7 +61,11 @@ cargo test -p libcfd --test live --features quic-edge-quiche \
 
 Named tests require a remotely managed tunnel with routed ingress hostnames. The WebSocket and TCP tests also need matching ingress rules. Missing prerequisites make a test fail; it is not skipped.
 
-Live tests cache credentials under `tests/state/` at the workspace root. That directory is gitignored and contains real secrets, so never commit or share its contents. Set `RUST_LOG` to control test log output.
+Live tests keep their state in `~/.cache/libcfd/live/` (or `$XDG_CACHE_HOME/libcfd/live/`; set `LIBCFD_LIVE_STATE` to use another directory). Every checkout and worktree shares it. It holds real secrets, so never share its contents.
+
+All quick-tunnel tests reuse one cached tunnel. The cache is replaced only when the edge rejects the tunnel. If the edge can't be reached, the test fails after a minute with a message about port 7844 and the cache is kept. Set `LIBCFD_LIVE_FRESH=1` to start with a new tunnel. When the quick tunnel API rate-limits you (HTTP 429), the tests stop asking it for 15 minutes; delete `quick_tunnel_cooldown` in the state directory to retry sooner.
+
+Set `RUST_LOG` to control test log output.
 
 ## API documentation
 
