@@ -14,7 +14,7 @@
 
 ### Added
 
-- `configure_socket` lets you adjust every socket libcfd opens before it binds or connects: bind it to a network interface, set a firewall mark, change buffer sizes. The callback receives a `NewSocket` that says what the socket is for and borrows the operating-system socket, so it works with `socket2` or any other socket library. Host names are still resolved by the system resolver.
+- `configure_socket` adjusts each socket libcfd opens before it binds or connects, for example to bind it to a network interface. Host names are still resolved by the system resolver.
 
 ### Fixes
 
@@ -29,7 +29,7 @@
 - Quick tunnel creation uses one timeout for the whole request, limits the response size, and handles chunked responses.
 - Credentials files and connector tokens are validated the same way.
 - Shutdown during registration closes the QUIC connection cleanly.
-- `Transport::Auto` falls back to HTTP/2 after `maximum_quic_failures` failed QUIC connections. It used to count one failure per pass over every edge address, so on networks that drop UDP the fallback took about 20 minutes.
+- `Transport::Auto` falls back to HTTP/2 after `maximum_quic_failures` failed QUIC connections. It used to count one failure per pass over every edge address, which delayed the fallback by many minutes on networks that drop UDP.
 
 ### Examples
 

@@ -17,9 +17,8 @@ pub mod run;
 #[cfg(quic_quinn)]
 pub mod websocket;
 
-/// Socket setup for every socket libcfd opens during a live test. Set
-/// `LIBCFD_LIVE_BIND_DEVICE` to bind them to one network interface, for
-/// example a VPN that can reach the edge when the default route cannot.
+/// Binds every socket libcfd opens to the network interface named by
+/// `LIBCFD_LIVE_BIND_DEVICE`, when it is set.
 pub fn configure_socket() -> Option<libcfd::ConfigureSocket> {
     let device = std::env::var("LIBCFD_LIVE_BIND_DEVICE").ok()?;
     #[cfg(any(target_os = "linux", target_os = "android"))]

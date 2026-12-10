@@ -30,9 +30,8 @@ use libcfd::{QuickTunnel, QuickTunnelOptions, create_quick_tunnel};
 use super::{DNS_WAIT, POLL_INTERVAL};
 
 /// How long a quick tunnel may go without a connection before the cache
-/// treats it as deleted. The edge removes idle quick tunnels after a few
-/// minutes and then answers "Tunnel not found" as a retryable error, so
-/// waiting for a rejection is not enough.
+/// treats it as deleted. The edge reports deleted quick tunnels with a
+/// retryable error, so waiting for a rejection is not enough.
 #[cfg(feature = "quick-tunnel")]
 const QUICK_TUNNEL_IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 

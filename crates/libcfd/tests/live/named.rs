@@ -3,12 +3,11 @@
 //! These are ignored by default and run only on demand with
 //! `NAMED_TUNNEL_TOKEN` set in the environment; no token file is read.
 //! See `CONTRIBUTING.md` for opt-in live-test instructions, filters, feature
-//! selection, and prerequisites. The token is written as a
-//! credentials file in the live-test state directory, loaded back through
-//! the credentials-file path,
-//! and the edge's remotely managed configuration supplies the routed hostname
-//! used for the public request. The raw token is never stored in generated
-//! state.
+//! selection, and prerequisites. The token is written as a credentials file
+//! in the live-test state directory and loaded back through the
+//! credentials-file path, and the edge's remotely managed configuration
+//! supplies the routed hostname used for the public request. The raw token is
+//! never stored in generated state.
 //!
 //! The WebSocket and TCP tests are independent of the HTTP tests so an
 //! unavailable route produces a clear prerequisite failure instead of a
