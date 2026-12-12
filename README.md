@@ -150,3 +150,13 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for build, test and live-test instruction
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE). libcfd is an independent implementation and is not affiliated with Cloudflare.
+
+## Star History
+
+<a href="https://www.star-history.com/#apersomany/libcfd&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=apersomany/libcfd&type=Date&theme=dark">
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=apersomany/libcfd&type=Date">
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=apersomany/libcfd&type=Date">
+  </picture>
+</a>
