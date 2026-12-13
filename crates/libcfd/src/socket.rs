@@ -21,6 +21,10 @@
 //!
 //! Host names are still resolved by the system resolver, which the callback
 //! does not reach.
+//!
+//! HTTP/2 edge connections have TCP keep-alive turned on before the callback
+//! runs, so a dead network path ends the connection and libcfd reconnects.
+//! The callback can change or turn off those settings.
 
 use std::io;
 use std::net::SocketAddr;
@@ -97,8 +101,30 @@ impl std::os::windows::io::AsSocket for NewSocket<'_> {
     }
 }
 
-/// Creates a socket for `peer`, lets `configure` adjust it, and returns it
-/// in non-blocking mode.
+/// Idle time before the first keep-alive probe on an HTTP/2 edge connection,
+/// and the time between probes. These are the defaults of Go's dialer, which
+/// cloudflared uses for its HTTP/2 edge connections.
+#[cfg(feature = "h2-edge")]
+const EDGE_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg(feature = "h2-edge")]
+fn edge_keepalive() -> socket2::TcpKeepalive {
+    let keepalive = socket2::TcpKeepalive::new().with_time(EDGE_KEEPALIVE);
+    #[cfg(any(
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "windows",
+    ))]
+    let keepalive = keepalive.with_interval(EDGE_KEEPALIVE);
+    keepalive
+}
+
+/// Creates a socket for `peer`, applies libcfd's defaults, lets `configure`
+/// adjust it, and returns it in non-blocking mode.
 fn create(
     kind: SocketKind,
     purpose: SocketPurpose,
@@ -110,6 +136,12 @@ fn create(
         SocketKind::Udp => (Type::DGRAM, Protocol::UDP),
     };
     let socket = Socket::new(Domain::for_address(peer), socket_type, Some(protocol))?;
+    // Without keep-alive an idle HTTP/2 connection never notices a dead path,
+    // because libcfd only writes when the edge sends a request.
+    #[cfg(feature = "h2-edge")]
+    if kind == SocketKind::Tcp && purpose == SocketPurpose::Edge {
+        socket.set_tcp_keepalive(&edge_keepalive())?;
+    }
     if let Some(configure) = configure {
         configure(&NewSocket {
             socket: &socket,
@@ -196,6 +228,35 @@ mod tests {
             *calls.lock().unwrap(),
             [(SocketKind::Tcp, SocketPurpose::Edge, peer)]
         );
+    }
+
+    #[cfg(feature = "h2-edge")]
+    #[tokio::test]
+    async fn edge_tcp_connection_uses_keepalive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+
+        let stream = connect_tcp(peer, SocketPurpose::Edge, None).await.unwrap();
+
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(socket.tcp_keepalive_time().unwrap(), EDGE_KEEPALIVE);
+    }
+
+    #[cfg(feature = "h2-edge")]
+    #[tokio::test]
+    async fn configure_can_turn_off_edge_keepalive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        let configure: ConfigureSocket =
+            Arc::new(|socket| socket2::SockRef::from(socket).set_keepalive(false));
+
+        let stream = connect_tcp(peer, SocketPurpose::Edge, Some(&configure))
+            .await
+            .unwrap();
+
+        assert!(!socket2::SockRef::from(&stream).keepalive().unwrap());
     }
 
     #[cfg(any(feature = "h2-edge", feature = "quick-tunnel"))]
