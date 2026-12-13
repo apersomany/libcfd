@@ -1,11 +1,15 @@
 //! Reconnect delay computation, mirroring cloudflared's
-//! `retry.BackoffHandler`: a random value in `[0, base * 2^retries)`.
+//! `retry.BackoffHandler`: a random value in `[0, base * 2^retries)`, where
+//! `retries` stops growing at cloudflared's default `--retries` of 5.
 
 use std::time::Duration;
 
+/// The largest backoff exponent, so the delay never exceeds `base * 32`.
+const MAXIMUM_EXPONENT: u32 = 5;
+
 /// The reconnect delay for a failed attempt.
 pub(crate) fn retry_delay(retries: u32, base: Duration) -> Duration {
-    let exponent = retries.min(30);
+    let exponent = retries.min(MAXIMUM_EXPONENT);
     let base_nanoseconds = u64::try_from(base.as_nanos()).unwrap_or(u64::MAX);
     let maximum_nanoseconds = base_nanoseconds
         .saturating_mul(1u64 << exponent)
@@ -33,6 +37,18 @@ mod tests {
                 delay <= maximum,
                 "retries={retries} delay={delay:?} maximum={maximum:?}"
             );
+        }
+    }
+
+    #[test]
+    fn backoff_stops_growing_after_five_retries() {
+        let base = Duration::from_secs(1);
+        let maximum = base * 32;
+        for retries in [5, 6, 20, 30, u32::MAX] {
+            for _ in 0..64 {
+                let delay = retry_delay(retries, base);
+                assert!(delay < maximum, "retries={retries} delay={delay:?}");
+            }
         }
     }
 

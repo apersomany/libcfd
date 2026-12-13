@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- HTTP/2 edge connections turn on TCP keep-alive (15 seconds idle, then a probe every 15 seconds), as cloudflared's do. An idle connection used to stay open forever after its network path died, so the tunnel never reconnected. `configure_socket` can change or turn off these settings.
+- Reconnect delays stop growing at 32 times `backoff` (32 seconds by default), as cloudflared's do. They used to keep doubling up to 2^30 times `backoff`, so after a long network outage a tunnel could wait hours or days before trying again.
+
 ## 0.4.0
 
 ### Breaking changes

@@ -29,7 +29,8 @@ pub struct RunOptions {
     pub configuration_json: Vec<u8>,
     /// Per-connection establishment timeout.
     pub connect_timeout: Duration,
-    /// Base reconnect delay between failed attempts (exponential backoff).
+    /// Base reconnect delay between failed attempts (exponential backoff,
+    /// up to 32 times this base).
     pub backoff: Duration,
     /// Adjusts each socket opened for the edge. See
     /// [`EdgeOptions::configure_socket`](crate::EdgeOptions::configure_socket).
