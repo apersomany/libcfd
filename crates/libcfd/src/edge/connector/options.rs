@@ -43,7 +43,9 @@ pub struct EdgeOptions {
     /// Per-connection establishment timeout.
     pub connect_timeout: Duration,
     /// Base reconnect delay between failed attempts (exponential backoff).
-    /// Cloudflared's base is 1 second.
+    /// Each delay is random, below a limit that doubles with each failure and
+    /// stops at 32 times this base, as in cloudflared. Cloudflared's base is
+    /// 1 second.
     pub backoff: Duration,
     /// How long each shutdown step may take: unregistering, waiting for
     /// in-flight requests, and closing the connection. It does not bound the

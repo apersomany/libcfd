@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- Reconnect delays stop growing at 32 times `backoff` (32 seconds by default), as cloudflared's do. They used to keep doubling up to 2^30 times `backoff`, so after a long network outage a tunnel could wait hours or days before trying again.
+
 ## 0.4.0
 
 ### Breaking changes
