@@ -116,7 +116,15 @@ fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
     for line in contents.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("nameserver") {
-            let host = rest.trim();
+            // Like the C library, take only the address: it ends at
+            // whitespace or at a `#` or `;` comment.
+            let host = rest
+                .trim_start()
+                .split(|character: char| {
+                    character.is_whitespace() || character == '#' || character == ';'
+                })
+                .next()
+                .unwrap_or("");
             if let Ok(ip) = host.parse::<IpAddr>() {
                 addresses.push(SocketAddr::new(ip, 53));
             }
@@ -164,6 +172,18 @@ fn parse_netsh_dns(contents: &str) -> Vec<SocketAddr> {
     addresses
 }
 
+/// A `netsh` command that opens no console window. Without the flag, a GUI
+/// application that has no console flashes a new console window each time
+/// discovery runs.
+#[cfg(target_os = "windows")]
+fn netsh_command() -> std::process::Command {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = std::process::Command::new("netsh");
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
 async fn resolver_address() -> Vec<SocketAddr> {
     let mut candidates = Vec::new();
     if let Ok(contents) = tokio::fs::read_to_string("/etc/resolv.conf").await {
@@ -185,7 +205,7 @@ async fn resolver_address() -> Vec<SocketAddr> {
         && let Ok(addresses) = tokio::task::spawn_blocking(|| {
             let mut found = Vec::new();
             for family in ["ip", "ipv6"] {
-                if let Ok(output) = std::process::Command::new("netsh")
+                if let Ok(output) = netsh_command()
                     .args(["interface", family, "show", "dnsservers"])
                     .output()
                     && output.status.success()
@@ -245,13 +265,23 @@ async fn query_srv(
     socket.send(&query).await?;
 
     let mut buffer = vec![0u8; 4096];
-    let bytes_received = tokio::time::timeout(Duration::from_secs(5), socket.recv(&mut buffer))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns timeout"))??;
-    if bytes_received == 0 {
-        return Ok(Vec::new());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let bytes_received = tokio::time::timeout_at(deadline, socket.recv(&mut buffer))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns timeout"))??;
+        if bytes_received == 0 {
+            return Ok(Vec::new());
+        }
+        let response = &buffer[..bytes_received];
+        // A reply with another ID answers some other query, such as a late
+        // reply to an earlier one, so keep waiting for this query's reply.
+        if response.len() >= 2 && u16::from_be_bytes([response[0], response[1]]) != identifier {
+            tracing::debug!(%resolver, "ignoring dns reply with another id");
+            continue;
+        }
+        return parse_srv_response(response, identifier);
     }
-    parse_srv_response(&buffer[..bytes_received], identifier)
 }
 
 fn parse_srv_response(bytes: &[u8], identifier: u16) -> io::Result<Vec<(String, u16)>> {
@@ -568,6 +598,19 @@ mod tests {
     }
 
     #[test]
+    fn resolv_conf_parser_ignores_text_after_the_address() {
+        let resolv = "nameserver 10.0.0.1 # office\nnameserver 10.0.0.2;backup\nnameserver\t10.0.0.3\textra\n";
+        assert_eq!(
+            parse_resolv_conf(resolv),
+            vec![
+                "10.0.0.1:53".parse().unwrap(),
+                "10.0.0.2:53".parse().unwrap(),
+                "10.0.0.3:53".parse().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
     fn platform_dns_parsers_extract_resolver_addresses() {
         let resolv = "nameserver 10.0.0.1\nnameserver 2001:4860:4860::8888\n";
         assert_eq!(
@@ -592,6 +635,33 @@ mod tests {
                 "8.8.8.8:53".parse().unwrap(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn srv_query_skips_a_stale_reply_and_waits_for_its_own() {
+        let resolver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let resolver_address = resolver.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut query = vec![0u8; 512];
+            let (_, client) = resolver.recv_from(&mut query).await.unwrap();
+            let identifier = u16::from_be_bytes([query[0], query[1]]);
+            let stale = build_srv_response_packet(
+                identifier.wrapping_add(1),
+                true,
+                "stale.example.com",
+                7844,
+            );
+            resolver.send_to(&stale, client).await.unwrap();
+            let answer = build_srv_response_packet(identifier, true, "region.example.com", 7844);
+            resolver.send_to(&answer, client).await.unwrap();
+        });
+
+        let records = query_srv(resolver_address, SRV_SERVICE, SRV_PROTOCOL, SRV_NAME, None)
+            .await
+            .expect("the matching reply should be used");
+
+        assert_eq!(records, [("region.example.com".to_string(), 7844)]);
+        server.await.unwrap();
     }
 
     #[tokio::test]

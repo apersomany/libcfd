@@ -5,6 +5,7 @@
 ### Fixes
 
 - WebSocket and TCP streams no longer hang when the origin stops reading until its own replies are read. Each direction of a stream used to wait while the other one was blocked on a write, so both sides could wait on each other forever.
+- Edge discovery keeps waiting when a DNS reply for another query arrives first, as standard resolvers do. It used to give up on that reply, so the tunnel fell back to the default edge hostnames and lost the configured region.
 - HTTP/2 answers the edge's configuration pushes with cloudflared's reply, `{"lastAppliedVersion":N,"err":null}`. It used to send `latestAppliedVersion` and an empty-string `err`, so the edge could not read which configuration version the connection applied.
 - HTTP/2 stops streaming a response when the edge resets its stream, for example because the visitor closed the page. A response whose body was waiting for data, such as an idle event stream, used to keep its task and the origin body alive until the origin sent more data, possibly forever, and held up shutdown for the whole grace period.
 - Responses that finish while an HTTP/2 connection shuts down reach the edge. libcfd used to drop the connection as soon as the last request finished, before its final frames were sent, so those responses were often cut off.
@@ -21,6 +22,9 @@
 - A `create_quick_tunnel` request that runs past `http_timeout` fails with `QuickTunnelRequest` carrying an `io::ErrorKind::TimedOut` error, like other failed requests. It used to be reported as `QuickTunnelApi`, the error for a service that rejected the request.
 - An HTTP error status from the quick tunnel API is returned as the new `tunnel::Error::QuickTunnelStatus`, which carries the status code, so callers can tell a 429 rate limit from other failures without matching on the message. It used to be folded into the `QuickTunnelApi` message.
 - When one side of a WebSocket or TCP stream fails, for example because the client disconnected abruptly, the other side is closed too. It used to be left open, so an origin waiting for the client kept the stream and its task alive until the origin gave up on its own, which an idle WebSocket server may never do.
+- TCP connections, including HTTP/2 edge connections, turn off Nagle's algorithm (`TCP_NODELAY`), as cloudflared's do. Small HTTP/2 frames such as response headers used to wait for the edge to acknowledge earlier data, which could add tens to hundreds of milliseconds to responses. `configure_socket` can turn it back on.
+- On Windows, edge discovery runs `netsh` without opening a console window. A GUI application without a console used to flash two console windows each time the tunnel looked up edge addresses, which it does when it starts and again while it reconnects.
+- Edge discovery reads `nameserver` lines in `/etc/resolv.conf` that have a comment or other text after the address, as the C library does. It used to skip them, so SRV discovery fell back to 1.1.1.1 and, where that was blocked, to the default edge hostnames, dropping the configured region.
 
 ## 0.4.1
 
