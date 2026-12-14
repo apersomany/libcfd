@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- WebSocket and TCP streams no longer hang when the origin stops reading until its own replies are read. Each direction of a stream used to wait while the other one was blocked on a write, so both sides could wait on each other forever.
+- When one side of a WebSocket or TCP stream fails, for example because the client disconnected abruptly, the other side is closed too. It used to be left open, so an origin waiting for the client kept the stream and its task alive until the origin gave up on its own, which an idle WebSocket server may never do.
+
 ## 0.4.1
 
 ### Fixes
