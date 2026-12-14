@@ -23,6 +23,7 @@ use crate::origin::{
 const HEADER_KEY_PREFIX: &str = "HttpHeader:";
 /// Max bytes drained from an unread request body after the handler returns.
 const DRAIN_LIMIT: u64 = 256 * 1024;
+/// Max time spent draining an unread request body after the handler returns.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Accepts incoming streams and dispatches each new data stream to a
@@ -275,7 +276,13 @@ fn build_request(connect: &ConnectRequest, body: Body) -> Result<Request> {
     let mut headers = http::HeaderMap::new();
     for (key, value) in &connect.metadata {
         if key == HTTP_METHOD_KEY {
-            method = http::Method::from_bytes(value.as_bytes()).unwrap_or(http::Method::GET);
+            // Like Go's `http.NewRequest`, an empty method means GET and an invalid one fails the request.
+            method = if value.is_empty() {
+                http::Method::GET
+            } else {
+                http::Method::from_bytes(value.as_bytes())
+                    .map_err(|_| Error::quic(format!("invalid request method {value:?}")))?
+            };
         } else if key == HTTP_HOST_KEY
             && let Ok(header_value) = http::HeaderValue::from_str(value)
         {
@@ -314,36 +321,36 @@ fn encode_response_metadata(response: &Response) -> Vec<(String, String)> {
 }
 
 async fn drain_unread(stream: QuicStream) {
-    let mut drain = stream;
+    let mut drain = stream.clone();
+    if !drain_within_limits(&mut drain).await {
+        // Stop the read side so abandoned uploads beyond the drain limit do not hold the flow-control window open (cloudflared cancels the stream too).
+        stream.stop_read();
+    }
+}
+
+/// Reads and discards what is left of a request body within the byte, read
+/// count and time limits. Returns whether the body ended within them.
+async fn drain_within_limits<R: futures_util::io::AsyncRead + Unpin>(drain: &mut R) -> bool {
+    let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
     let mut buffer = [0u8; 8192];
     let mut total: u64 = 0;
     let mut read = 0;
-    let mut gave_up = false;
     loop {
-        let result = tokio::time::timeout(DRAIN_TIMEOUT, drain.read(&mut buffer)).await;
+        let result = tokio::time::timeout_at(deadline, drain.read(&mut buffer)).await;
         match result {
-            Ok(Ok(0)) => break,
+            Ok(Ok(0)) => return true,
             Ok(Ok(bytes_read)) => {
                 total = total.saturating_add(bytes_read as u64);
                 if total >= DRAIN_LIMIT {
-                    gave_up = true;
-                    break;
+                    return false;
                 }
             }
-            Ok(Err(_)) | Err(_) => {
-                gave_up = true;
-                break;
-            }
+            Ok(Err(_)) | Err(_) => return false,
         }
         read += 1;
         if read > 4096 {
-            gave_up = true;
-            break;
+            return false;
         }
-    }
-    if gave_up {
-        // Stop the read side so abandoned uploads beyond the drain limit do not hold the flow-control window open (cloudflared cancels the stream too).
-        drain.stop_read();
     }
 }
 
@@ -372,6 +379,17 @@ mod tests {
         assert_eq!(request.headers["content-type"], "text/plain");
     }
 
+    #[test]
+    fn build_request_rejects_an_invalid_method() {
+        let mut connect = http_request();
+        connect.metadata[0].1 = "GET /other".into();
+        assert!(build_request(&connect, Body::empty()).is_err());
+
+        connect.metadata[0].1 = String::new();
+        let request = build_request(&connect, Body::empty()).unwrap();
+        assert_eq!(request.method, http::Method::GET);
+    }
+
     #[tokio::test]
     async fn rpc_stream_left_open_by_the_edge_is_closed_after_the_timeout() {
         use tokio_util::compat::TokioAsyncReadCompatExt;
@@ -396,6 +414,28 @@ mod tests {
             matches!(outcome, Ok(Ok(()))),
             "an idle edge RPC stream must be released after the timeout"
         );
+    }
+
+    #[tokio::test]
+    async fn draining_a_slowly_sent_body_stops_after_a_bounded_time() {
+        use tokio::io::AsyncWriteExt as _;
+        use tokio_util::compat::TokioAsyncReadCompatExt;
+
+        let (connector, mut edge) = tokio::io::duplex(64 * 1024);
+        // One byte well inside each per-read timeout, for as long as the drain reads.
+        tokio::spawn(async move {
+            while edge.write_all(b"x").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let mut connector = connector.compat();
+        let reached_end = tokio::time::timeout(
+            DRAIN_TIMEOUT + Duration::from_secs(3),
+            drain_within_limits(&mut connector),
+        )
+        .await
+        .expect("a slowly sent body kept the drain running");
+        assert!(!reached_end);
     }
 
     #[test]

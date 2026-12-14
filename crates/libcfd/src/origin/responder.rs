@@ -9,9 +9,9 @@ use crate::origin::stream::{Stream, WebSocketConnection};
 ///
 /// Transports hand an `HttpResponder` to every
 /// [`HttpOrigin`](crate::HttpOrigin) call. [`send`](Self::send) delivers the
-/// [`Response`] to the edge; [`fail`](Self::fail) writes the message back as
-/// an error response. Handlers that await origin I/O may move the responder
-/// into a spawned task and respond when the work completes. Dropping the
+/// [`Response`] to the edge; [`fail`](Self::fail) answers with a 502 error.
+/// Handlers that await origin I/O may move the responder into a spawned
+/// task and respond when the work completes. Dropping the
 /// responder without responding surfaces as an
 /// `"origin handler produced no response"` error to the edge.
 pub struct HttpResponder {
@@ -31,8 +31,9 @@ impl HttpResponder {
         let _ = self.tx.send(Ok(response));
     }
 
-    /// Fails the request; the message is sent back to the edge as an error
-    /// response.
+    /// Fails the request with a 502 error. The message goes to the edge over
+    /// QUIC and to the debug log over HTTP/2; it is not sent as a response
+    /// body.
     pub fn fail(self, message: impl Into<String>) {
         let _ = self.tx.send(Err(message.into()));
     }
@@ -44,7 +45,7 @@ impl HttpResponder {
 /// [`StreamOrigin<WebSocketResponder>`](crate::StreamOrigin) call.
 /// [`upgrade`](Self::upgrade) delivers the [`WebSocketConnection`] (the 101
 /// response headers plus the origin byte stream) to the edge;
-/// [`fail`](Self::fail) writes the message back as an error response.
+/// [`fail`](Self::fail) answers with a 502 error.
 pub struct WebSocketResponder {
     tx: oneshot::Sender<Result<WebSocketConnection, String>>,
 }
@@ -63,8 +64,9 @@ impl WebSocketResponder {
         let _ = self.tx.send(Ok(connection));
     }
 
-    /// Fails the request; the message is sent back to the edge as an error
-    /// response.
+    /// Fails the request with a 502 error. The message goes to the edge over
+    /// QUIC and to the debug log over HTTP/2; it is not sent as a response
+    /// body.
     pub fn fail(self, message: impl Into<String>) {
         let _ = self.tx.send(Err(message.into()));
     }
@@ -77,7 +79,7 @@ impl WebSocketResponder {
 /// [`stream`](Self::stream) delivers the byte stream to pump with the edge;
 /// the transport owns the proxy acknowledgement (an empty `ConnectResponse`
 /// acknowledgement over QUIC, a synthesized 101 over HTTP/2).
-/// [`fail`](Self::fail) writes the message back as an error response.
+/// [`fail`](Self::fail) answers with a 502 error.
 pub struct TcpResponder {
     tx: oneshot::Sender<Result<Stream, String>>,
 }
@@ -95,8 +97,9 @@ impl TcpResponder {
         let _ = self.tx.send(Ok(stream));
     }
 
-    /// Fails the request; the message is sent back to the edge as an error
-    /// response.
+    /// Fails the request with a 502 error. The message goes to the edge over
+    /// QUIC and to the debug log over HTTP/2; it is not sent as a response
+    /// body.
     pub fn fail(self, message: impl Into<String>) {
         let _ = self.tx.send(Err(message.into()));
     }

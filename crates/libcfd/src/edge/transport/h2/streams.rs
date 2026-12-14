@@ -17,7 +17,10 @@ use libcfd_rpc::CloudflaredHandler;
 use super::H2Shared;
 use super::StreamType;
 use super::classify;
-use super::headers::{INTERNAL_UPGRADE_HEADER, encode_response_headers};
+use super::headers::{
+    INTERNAL_UPGRADE_HEADER, RESPONSE_METADATA_CLOUDFLARED, RESPONSE_METADATA_HEADER,
+    encode_response_headers,
+};
 use super::stream::{ReceiveStreamReader, SendStreamWriter, drain_unread_body};
 use super::websocket_accept;
 
@@ -232,16 +235,23 @@ fn write_h2_headers(
         .map_err(|error| Error::h2(format!("failed to send response headers: {error}")))
 }
 
-async fn write_h2_error(respond: SendResponse<Bytes>, message: &str) -> Result<()> {
-    let mut headers = http::HeaderMap::new();
-    headers.insert("content-type", "text/plain".parse().unwrap());
-    headers.insert("content-length", message.len().to_string().parse().unwrap());
-    let response = Response::new(
-        http::StatusCode::BAD_GATEWAY,
-        headers,
-        Body::from_bytes(message.as_bytes().to_vec()),
+/// Answers a failed request as cloudflared does: a bodyless 502 marked as
+/// coming from cloudflared, so the edge shows its own error page. The
+/// message stays in the log; it may describe internal addresses.
+async fn write_h2_error(mut respond: SendResponse<Bytes>, message: &str) -> Result<()> {
+    tracing::debug!("origin request failed: {message}");
+    let mut http_response = http::Response::builder()
+        .status(http::StatusCode::BAD_GATEWAY)
+        .body(())
+        .unwrap();
+    http_response.headers_mut().insert(
+        RESPONSE_METADATA_HEADER,
+        http::HeaderValue::from_static(RESPONSE_METADATA_CLOUDFLARED),
     );
-    write_h2_response(respond, response).await
+    respond
+        .send_response(http_response, true)
+        .map_err(|error| Error::h2(error.to_string()))?;
+    Ok(())
 }
 
 /// HTTP/2 has no 101; cloudflared remaps it to 200.
@@ -444,6 +454,39 @@ mod tests {
                 .map(|host| host.to_str().unwrap()),
             Some("app.example.com")
         );
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn handler_failure_is_reported_as_a_libcfd_error_without_its_message() {
+        use super::super::test_support;
+
+        let (mut server, mut client) = test_support::pair().await;
+        let shared = test_support::shared(crate::origin::Origin::http(
+            |_: Request, respond: HttpResponder| {
+                respond.fail("connect to 10.0.0.5:8080 failed");
+            },
+        ));
+        let request = http::Request::get("http://app.example.com/")
+            .body(())
+            .unwrap();
+        let (response, _send) = client.send_request(request, true).unwrap();
+        let (request, respond) = server.accept().await.unwrap().unwrap();
+        let handling = tokio::spawn(handle_stream(request, respond, shared));
+        let driver = tokio::spawn(async move {
+            std::future::poll_fn(|context| server.poll_closed(context)).await
+        });
+        let response = response.await.unwrap();
+        handling.await.unwrap().unwrap();
+        assert_eq!(response.status(), http::StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            response.headers().get(RESPONSE_METADATA_HEADER).unwrap(),
+            r#"{"src":"cloudflared"}"#,
+            "the edge must not pass a libcfd failure to the visitor as an origin response"
+        );
+        let body = test_support::read_body(response.into_body()).await.unwrap();
+        driver.abort();
+        assert!(body.is_empty(), "the handler's message reached the visitor");
     }
 
     #[test]

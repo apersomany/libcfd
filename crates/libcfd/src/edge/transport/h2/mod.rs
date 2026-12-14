@@ -243,7 +243,11 @@ fn classify(headers: &http::HeaderMap) -> StreamType {
         WEBSOCKET_UPGRADE => return StreamType::Websocket,
         _ => {}
     }
-    if headers.contains_key(INTERNAL_TCP_SOURCE_HEADER) {
+    // Like Go's `Header.Get(..) != ""`: an empty value does not make a TCP stream.
+    if headers
+        .get(INTERNAL_TCP_SOURCE_HEADER)
+        .is_some_and(|value| !value.is_empty())
+    {
         return StreamType::Tcp;
     }
     if upgrade == CONTROL_STREAM_UPGRADE {
@@ -376,6 +380,16 @@ mod tests {
         let mut headers = headers();
         headers.insert(INTERNAL_TCP_SOURCE_HEADER, "127.0.0.1".parse().unwrap());
         assert_eq!(classify(&headers), StreamType::Tcp);
+    }
+
+    #[test]
+    fn h2_classifier_ignores_an_empty_tcp_source() {
+        let mut headers = headers();
+        headers.insert(
+            INTERNAL_TCP_SOURCE_HEADER,
+            http::HeaderValue::from_static(""),
+        );
+        assert_eq!(classify(&headers), StreamType::Http);
     }
 
     #[test]

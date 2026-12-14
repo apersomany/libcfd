@@ -17,7 +17,8 @@ pub enum Error {
     QuickTunnelStatus {
         /// The HTTP status code.
         status: u16,
-        /// The response body, decoded as UTF-8 with invalid bytes replaced.
+        /// The start of the response body, decoded as UTF-8 with invalid
+        /// bytes replaced and control characters escaped.
         message: String,
     },
     /// The quick tunnel HTTP API response could not be parsed.

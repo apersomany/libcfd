@@ -16,6 +16,9 @@ pub(crate) const RESPONSE_USER_HEADERS: &str = "cf-cloudflared-response-headers"
 pub(crate) const RESPONSE_METADATA_HEADER: &str = "cf-cloudflared-response-meta";
 /// Metadata value cloudflared sets when the response comes from the origin.
 const RESPONSE_METADATA_ORIGIN: &str = r#"{"src":"origin"}"#;
+/// Metadata value cloudflared sets on its own error responses, so the edge
+/// answers the visitor itself instead of passing the response through.
+pub(crate) const RESPONSE_METADATA_CLOUDFLARED: &str = r#"{"src":"cloudflared"}"#;
 /// The internal upgrade header used to classify edge-initiated streams.
 pub(crate) const INTERNAL_UPGRADE_HEADER: &str = "cf-cloudflared-proxy-connection-upgrade";
 pub(crate) const INTERNAL_TCP_SOURCE_HEADER: &str = "cf-cloudflared-proxy-src";
