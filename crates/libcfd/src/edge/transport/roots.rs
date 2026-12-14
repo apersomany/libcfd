@@ -42,4 +42,22 @@ mod tests {
             .expect("bundled Cloudflare roots must be valid PEM certificates");
         assert!(!certificates.is_empty());
     }
+
+    #[cfg(any(
+        feature = "quick-tunnel",
+        feature = "quic-edge-quinn",
+        feature = "h2-edge"
+    ))]
+    #[test]
+    fn bundled_web_pki_roots_leave_out_distrusted_emsign_root() {
+        // RUSTSEC-2026-0381: paths through this root's distrusted
+        // intermediates must not verify.
+        let distrusted = b"emSign ECC Root CA - G3";
+        assert!(!webpki_roots::TLS_SERVER_ROOTS.iter().any(|anchor| {
+            anchor
+                .subject
+                .windows(distrusted.len())
+                .any(|window| window == distrusted)
+        }));
+    }
 }
