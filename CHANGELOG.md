@@ -65,6 +65,12 @@
 - A remote configuration that is already applied is not applied again after a reconnect, as in cloudflared. The edge pushes the configuration on every new connection, so `on_remote_configuration` used to run again after each reconnect, and an edge server that lagged behind could put an older configuration back.
 - `create_quick_tunnel` moves on from an address that never answers. Such an address, for example over an IPv6 route that silently drops packets, used to take up the whole `http_timeout`, so the request failed although the next address worked. Each address now gets an even share of the time, as in Go.
 
+### Security
+
+Each of these let a visitor of a tunnel hold up or end its connections (denial of service). None exposed or changed data.
+
+- QUIC: each connection accepts up to 16,384 concurrent request streams from the edge, up from 256 (cloudflared allows far more). WebSocket, TCP and other long-lived requests each hold a stream while they stay open, and once the limit was reached the connection took no new requests.
+
 ### Performance
 
 - HTTP/2 advertises 1 MiB receive windows per stream and per connection, as cloudflared does, instead of h2's 64 KiB. Request bodies used to arrive at most 64 KiB per round trip to the edge, about 3 MiB/s at a 20 ms round trip.

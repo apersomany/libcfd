@@ -27,7 +27,7 @@ use crate::socket::{self, ConfigureSocket, SocketPurpose};
 use super::{
     EDGE_ALPN, EDGE_SNI, KEEPALIVE_INTERVAL, MAXIMUM_CONNECTION_RECEIVE_WINDOW,
     MAXIMUM_DATAGRAM_SIZE, MAXIMUM_IDLE_TIMEOUT, MAXIMUM_INCOMING_STREAMS,
-    MAXIMUM_STREAM_RECEIVE_WINDOW,
+    MAXIMUM_INCOMING_UNIDIRECTIONAL_STREAMS, MAXIMUM_STREAM_RECEIVE_WINDOW,
 };
 
 /// A QUIC connection to the edge.
@@ -174,7 +174,7 @@ fn transport_configuration() -> TransportConfig {
         VarInt::from_u64(MAXIMUM_INCOMING_STREAMS).expect("stream count fits"),
     );
     configuration.max_concurrent_uni_streams(
-        VarInt::from_u64(MAXIMUM_INCOMING_STREAMS).expect("stream count fits"),
+        VarInt::from_u64(MAXIMUM_INCOMING_UNIDIRECTIONAL_STREAMS).expect("stream count fits"),
     );
     configuration
 }

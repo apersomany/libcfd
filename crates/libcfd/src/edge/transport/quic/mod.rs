@@ -49,4 +49,11 @@ pub(crate) const CONNECTION_RECEIVE_WINDOW: u64 = 2 * 1024 * 1024;
 /// which quic-go grows its windows from 512 KiB.
 pub(crate) const MAXIMUM_STREAM_RECEIVE_WINDOW: u64 = 6 * 1024 * 1024;
 pub(crate) const MAXIMUM_CONNECTION_RECEIVE_WINDOW: u64 = 30 * 1024 * 1024;
-pub(crate) const MAXIMUM_INCOMING_STREAMS: u64 = 256;
+/// Request streams the edge may hold open at once on one connection. Every
+/// long-lived request (a WebSocket, a TCP stream, an event stream) keeps one
+/// open for its whole life. cloudflared allows 2^60; quinn reserves a table
+/// entry for each allowed stream when the connection starts, so this stays
+/// bounded.
+pub(crate) const MAXIMUM_INCOMING_STREAMS: u64 = 16 * 1024;
+/// The edge opens no unidirectional streams of its own.
+pub(crate) const MAXIMUM_INCOMING_UNIDIRECTIONAL_STREAMS: u64 = 256;

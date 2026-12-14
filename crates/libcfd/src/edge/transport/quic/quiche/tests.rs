@@ -596,6 +596,22 @@ async fn packets_after_a_failed_send_still_go_out() {
     assert!(received.ends_with(&[1, 2]), "{received:?}");
 }
 
+#[test]
+fn quiche_edge_can_hold_many_concurrent_request_streams() {
+    let local: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let peer: SocketAddr = "127.0.0.1:2".parse().unwrap();
+    let (_client, mut server) = handshake_in_memory(local, peer);
+    // Each long-lived request (a WebSocket, a TCP stream, an event stream)
+    // holds one server-initiated bidirectional stream open.
+    for index in 0..4096u64 {
+        let identifier = 4 * index + 1;
+        assert!(
+            server.stream_send(identifier, b"x", false).is_ok(),
+            "the edge could not open concurrent request stream {index}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn quiche_sends_the_first_handshake_packet() {
     let edge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
