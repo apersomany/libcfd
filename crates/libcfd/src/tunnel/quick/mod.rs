@@ -155,13 +155,18 @@ pub async fn create_quick_tunnel(options: &QuickTunnelOptions) -> Result<QuickTu
         options.configure_socket.as_ref(),
     )
     .await?;
+    parse_api_response(status, &body)
+}
+
+/// Checks the HTTP status of a quick tunnel API response, then decodes it.
+fn parse_api_response(status: u16, body: &[u8]) -> Result<QuickTunnel> {
     if status >= 300 {
-        let message = String::from_utf8_lossy(&body);
-        return Err(Error::quick_tunnel_api(format!(
-            "service returned status {status}: {message}"
-        )));
+        return Err(Error::Tunnel(crate::tunnel::Error::QuickTunnelStatus {
+            status,
+            message: String::from_utf8_lossy(body).into_owned(),
+        }));
     }
-    parse_response(&body)
+    parse_response(body)
 }
 
 /// Validates and decodes a quick tunnel API response body.
@@ -243,6 +248,18 @@ mod tests {
             br#"{"success":true,"result":{"name":"","account_tag":"a","secret":"c2VjcmV0"}}"#;
         let error = parse_response(body).unwrap_err();
         assert!(error.to_string().contains("id or hostname"), "{error}");
+    }
+
+    #[test]
+    fn quick_response_error_status_is_typed() {
+        let error = parse_api_response(429, b"rate limited").unwrap_err();
+        match error {
+            Error::Tunnel(crate::tunnel::Error::QuickTunnelStatus { status, message }) => {
+                assert_eq!(status, 429);
+                assert_eq!(message, "rate limited");
+            }
+            other => panic!("expected the HTTP status, got {other:?}"),
+        }
     }
 
     #[test]
