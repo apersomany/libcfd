@@ -70,6 +70,7 @@
 Each of these let a visitor of a tunnel hold up or end its connections (denial of service). None exposed or changed data.
 
 - QUIC: each connection accepts up to 16,384 concurrent request streams from the edge, up from 256 (cloudflared allows far more). WebSocket, TCP and other long-lived requests each hold a stream while they stay open, and once the limit was reached the connection took no new requests.
+- QUIC stops streaming a response when the edge stops its stream, for example because the visitor closed the page, as cloudflared does. A response whose body was waiting for data, such as an idle event stream or a long poll, used to keep its task, the origin body and one of the connection's incoming-stream slots until the origin sent more data, possibly forever.
 
 ### Performance
 

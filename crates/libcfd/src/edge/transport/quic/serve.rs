@@ -92,7 +92,7 @@ pub(crate) async fn serve_requests(
     result
 }
 
-async fn serve_stream(
+pub(super) async fn serve_stream(
     origin: &Origin,
     configuration_handler: &EdgeConfigurationHandler,
     stream: QuicStream,
@@ -194,7 +194,7 @@ async fn handle_quic_http(
     let mut body = response.body;
     if let Err(error) = write_body(&mut body, &mut response_stream).await {
         stream.cancel_write();
-        return Err(Error::edge_io(error));
+        return Err(error);
     }
     tracing::trace!(stream = stream.id(), "response sent");
 
@@ -322,19 +322,35 @@ async fn write_response_preamble(
     Ok(())
 }
 
-/// Copies a response body to the stream: a [`Body::from_bytes`] body in one
-/// write, any other body through a [`CopyBuffer`].
-async fn write_body(body: &mut Body, stream: &mut QuicStream) -> std::io::Result<()> {
+/// Copies a response body to the edge until it ends or the edge stops the
+/// stream: a [`Body::from_bytes`] body in one write, any other body through a
+/// [`CopyBuffer`]. Watching for the stop while the body is idle keeps a
+/// visitor that went away from leaving this task, and its stream, waiting on
+/// the origin.
+async fn write_body(body: &mut Body, stream: &mut QuicStream) -> Result<()> {
+    let stopped = stream.stopped();
+    tokio::pin!(stopped);
+    let identifier = stream.id();
+    let stopped_error = || Error::quic(format!("edge stopped stream {identifier}"));
     if let Some(bytes) = body.take_bytes() {
-        return stream.write_all(&bytes).await;
+        return tokio::select! {
+            written = stream.write_all(&bytes) => written.map_err(Error::edge_io),
+            () = &mut stopped => Err(stopped_error()),
+        };
     }
     let mut buffer = CopyBuffer::new();
     loop {
-        let length = body.read(buffer.as_mut()).await?;
-        if length == 0 {
+        let bytes_read = tokio::select! {
+            read = body.read(buffer.as_mut()) => read.map_err(Error::edge_io)?,
+            () = &mut stopped => return Err(stopped_error()),
+        };
+        if bytes_read == 0 {
             return Ok(());
         }
-        stream.write_all(buffer.filled(length)).await?;
+        stream
+            .write_all(buffer.filled(bytes_read))
+            .await
+            .map_err(Error::edge_io)?;
     }
 }
 

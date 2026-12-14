@@ -10,6 +10,7 @@
 //! data is currently available, `Ok((0, true))` when the peer's FIN has been
 //! consumed, and `Err(InvalidStreamState)` when the stream no longer exists.
 
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -160,6 +161,29 @@ impl QuicStream {
             waker.wake();
         }
         self.shared.notify.notify_one();
+    }
+
+    /// Resolves once the edge stops the write side (STOP_SENDING) or the
+    /// stream or connection otherwise ends.
+    pub(crate) fn stopped(&self) -> impl Future<Output = ()> + Send + 'static {
+        let shared = self.shared.clone();
+        std::future::poll_fn(move |context| {
+            let mut guard = shared.inner.lock().unwrap();
+            if guard.closed {
+                return Poll::Ready(());
+            }
+            // quiche answers a STOP_SENDING with a reset and marks the stream
+            // writable, so the driver wakes write wakers when it arrives.
+            match guard.connection.stream_capacity(shared.stream_identifier) {
+                Ok(_) => {
+                    guard
+                        .write_wakers
+                        .insert(shared.stream_identifier, context.waker().clone());
+                    Poll::Pending
+                }
+                Err(_) => Poll::Ready(()),
+            }
+        })
     }
 }
 

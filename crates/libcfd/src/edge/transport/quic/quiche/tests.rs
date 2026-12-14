@@ -612,6 +612,86 @@ fn quiche_edge_can_hold_many_concurrent_request_streams() {
     }
 }
 
+/// A response body that never produces data, like an idle event stream.
+struct IdleBody;
+
+impl futures_util::io::AsyncRead for IdleBody {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+        _buffer: &mut [u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn quiche_http_stream_ends_when_edge_stops_an_idle_response_body() {
+    use crate::origin::{Body, HttpResponder, Origin, Request, Response};
+    use libcfd_rpc::quic::{
+        ConnectRequest, ConnectionType, DATA_STREAM_PROTOCOL_SIGNATURE, PROTOCOL_V1,
+        encode_connect_request,
+    };
+
+    let (connection, mut server, peer_socket) = driven_pair().await;
+    let connection = Arc::new(connection);
+    let mut request = DATA_STREAM_PROTOCOL_SIGNATURE.to_vec();
+    request.extend_from_slice(PROTOCOL_V1);
+    request.extend(encode_connect_request(&ConnectRequest {
+        destination: "http://localhost/events".into(),
+        connection_type: ConnectionType::Http,
+        metadata: vec![("HttpMethod".into(), "GET".into())],
+    }));
+    server.stream_send(1, &request, true).unwrap();
+    let origin = Origin::http(|_: Request, respond: HttpResponder| {
+        respond.send(Response::new(
+            http::StatusCode::OK,
+            http::HeaderMap::new(),
+            Body::from_reader(IdleBody),
+        ));
+    });
+    let mut serving = tokio::spawn({
+        let connection = connection.clone();
+        async move {
+            let stream = connection.accept_stream().await?.expect("a request stream");
+            let configuration_handler =
+                crate::edge::configuration::EdgeConfigurationHandler::new(None);
+            super::super::serve::serve_stream(&origin, &configuration_handler, stream).await
+        }
+    });
+
+    // The response head reaches the edge; the body stays idle.
+    let mut buffer = [0u8; 4096];
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            exchange(&mut server, &peer_socket).await;
+            if matches!(server.stream_recv(1, &mut buffer), Ok((length, _)) if length > 0) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the edge must receive the response head");
+
+    // The visitor goes away: the edge stops the response.
+    server
+        .stream_shutdown(1, quiche::Shutdown::Read, 0)
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                joined = &mut serving => return joined,
+                () = exchange(&mut server, &peer_socket) => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the stream task kept waiting on the origin body after the edge stopped the stream"
+    );
+}
+
 #[tokio::test]
 async fn quiche_sends_the_first_handshake_packet() {
     let edge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
