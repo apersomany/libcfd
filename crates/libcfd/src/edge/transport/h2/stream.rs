@@ -172,6 +172,14 @@ impl SendStreamWriter {
             closed: false,
         }
     }
+
+    /// Resolves once the peer resets the stream.
+    pub(crate) fn poll_reset(
+        &mut self,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<h2::Reason, h2::Error>> {
+        self.send.poll_reset(context)
+    }
 }
 
 impl AsyncWrite for SendStreamWriter {

@@ -43,6 +43,7 @@ async fn handle_h2_http(
     let (parts, body) = request.into_parts();
     let mut headers = parts.headers;
     headers.remove(INTERNAL_UPGRADE_HEADER);
+    insert_host_header(&mut headers, &parts.uri);
     let (reader, unread_body) = ReceiveStreamReader::with_unread_return(body);
     let request = Request::new(parts.method, parts.uri, headers, Body::from_reader(reader));
     let (responder, receiver) = HttpResponder::channel();
@@ -66,6 +67,7 @@ async fn handle_h2_websocket(
     let (parts, body) = request.into_parts();
     let mut headers = parts.headers;
     headers.remove(INTERNAL_UPGRADE_HEADER);
+    insert_host_header(&mut headers, &parts.uri);
     let request = Request::new(parts.method, parts.uri, headers, Body::empty());
     let (responder, receiver) = WebSocketResponder::channel();
     websocket.connect(request, responder);
@@ -155,10 +157,18 @@ async fn handle_h2_configuration(
             error: format!("config update body is not valid JSON: {error}"),
         },
     };
-    let reply = serde_json::to_string(&serde_json::json!({
-        "latestAppliedVersion": response.latest_applied_version,
-        "err": response.error,
-    }))
+    // cloudflared's reply: `{"lastAppliedVersion":N,"err":null}` on success.
+    #[derive(serde::Serialize)]
+    struct ConfigurationUpdateReply<'a> {
+        #[serde(rename = "lastAppliedVersion")]
+        last_applied_version: i32,
+        #[serde(rename = "err")]
+        error: Option<&'a str>,
+    }
+    let reply = serde_json::to_string(&ConfigurationUpdateReply {
+        last_applied_version: response.latest_applied_version,
+        error: (!response.error.is_empty()).then_some(response.error.as_str()),
+    })
     .map_err(|error| Error::h2(error.to_string()))?;
     let send = respond
         .send_response(http::Response::new(()), false)
@@ -186,7 +196,22 @@ async fn write_h2_response(mut respond: SendResponse<Bytes>, response: Response)
     let send = write_h2_headers(&mut respond, &response)?;
     let mut writer = SendStreamWriter::new(send);
     let mut body = response.body;
-    futures_util::io::copy(&mut body, &mut writer).await?;
+    // Watch for a reset while the origin body is idle: otherwise a client
+    // that went away leaves this task waiting on the origin indefinitely.
+    let mut buffer = vec![0u8; 8192];
+    loop {
+        let bytes_read = tokio::select! {
+            read = body.read(&mut buffer) => read?,
+            reset = std::future::poll_fn(|context| writer.poll_reset(context)) => {
+                let reason = reset.map_err(|error| Error::h2(error.to_string()))?;
+                return Err(Error::h2(format!("edge reset the stream: {reason}")));
+            }
+        };
+        if bytes_read == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..bytes_read]).await?;
+    }
     writer.close().await?;
     Ok(())
 }
@@ -228,16 +253,198 @@ fn remap_status(status: http::StatusCode) -> http::StatusCode {
     }
 }
 
+/// Sets `Host` from `:authority`, where the edge's HTTP/2 client puts it, so
+/// handlers see the same header as over QUIC.
+fn insert_host_header(headers: &mut http::HeaderMap, uri: &http::Uri) {
+    if !headers.contains_key(http::header::HOST)
+        && let Some(authority) = uri.authority()
+        && let Ok(host) = http::HeaderValue::from_str(authority.as_str())
+    {
+        headers.insert(http::header::HOST, host);
+    }
+}
+
+/// The TCP destination, like Go's `Request.Host`: the `Host` header or the
+/// whole `:authority`, port included.
 fn request_host(parts: &http::request::Parts) -> String {
     if let Some(host) = parts.headers.get(http::header::HOST) {
         return host.to_str().unwrap_or("").to_string();
     }
-    parts.uri.host().unwrap_or("").to_string()
+    parts
+        .uri
+        .authority()
+        .map_or("", |authority| authority.as_str())
+        .to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn configuration_update_reply_matches_cloudflared() {
+        use super::super::test_support;
+
+        let (mut server, mut client) = test_support::pair().await;
+        let shared = test_support::shared(crate::origin::Origin::http(
+            |_: Request, _: HttpResponder| {},
+        ));
+        let request = http::Request::post("http://localhost/")
+            .header(INTERNAL_UPGRADE_HEADER, super::super::CONFIGURATION_UPDATE)
+            .body(())
+            .unwrap();
+        let (response, mut send) = client.send_request(request, false).unwrap();
+        send.send_data(
+            Bytes::from_static(br#"{"version":2,"config":{"ingress":[]}}"#),
+            true,
+        )
+        .unwrap();
+        let serving = async {
+            let (request, respond) = server.accept().await.unwrap().unwrap();
+            handle_stream(request, respond, shared).await.unwrap();
+            std::future::poll_fn(|context| server.poll_closed(context)).await
+        };
+        let reply = async {
+            let response = response.await.unwrap();
+            test_support::read_body(response.into_body()).await.unwrap()
+        };
+        let reply = tokio::select! {
+            reply = reply => reply,
+            _ = serving => panic!("connection closed before the reply"),
+        };
+        assert_eq!(
+            String::from_utf8(reply).unwrap(),
+            r#"{"lastAppliedVersion":2,"err":null}"#
+        );
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn http_stream_ends_when_edge_resets_during_idle_response_body() {
+        use super::super::test_support;
+
+        /// A response body that never produces data, like an idle event stream.
+        struct IdleBody;
+
+        impl futures_io::AsyncRead for IdleBody {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _context: &mut std::task::Context<'_>,
+                _buffer: &mut [u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Pending
+            }
+        }
+
+        let (mut server, mut client) = test_support::pair().await;
+        let shared = test_support::shared(crate::origin::Origin::http(
+            |_: Request, respond: HttpResponder| {
+                respond.send(Response::new(
+                    http::StatusCode::OK,
+                    http::HeaderMap::new(),
+                    Body::from_reader(IdleBody),
+                ));
+            },
+        ));
+        let request = http::Request::get("http://localhost/events")
+            .body(())
+            .unwrap();
+        let (response, send) = client.send_request(request, true).unwrap();
+        let (request, respond) = server.accept().await.unwrap().unwrap();
+        let handling = tokio::spawn(handle_stream(request, respond, shared));
+        let driver = tokio::spawn(async move {
+            std::future::poll_fn(|context| server.poll_closed(context)).await
+        });
+        let response = response.await.unwrap();
+        // The client goes away: dropping its handles resets the stream.
+        drop(response);
+        drop(send);
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(2), handling).await;
+        driver.abort();
+        assert!(
+            finished.is_ok(),
+            "the stream task kept waiting on the origin body after the edge reset the stream"
+        );
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn tcp_stream_destination_keeps_the_port() {
+        use super::super::test_support;
+        use crate::origin::{Origin, StreamOrigin, TcpResponder};
+
+        struct Destination(std::sync::mpsc::Sender<http::Uri>);
+
+        impl StreamOrigin<TcpResponder> for Destination {
+            fn connect(&self, request: Request, respond: TcpResponder) {
+                self.0.send(request.uri).unwrap();
+                respond.fail("not connecting in this test");
+            }
+        }
+
+        let (mut server, mut client) = test_support::pair().await;
+        let (destination_tx, destination_rx) = std::sync::mpsc::channel();
+        let shared = test_support::shared(
+            Origin::http(|_: Request, _: HttpResponder| {}).with_tcp(Destination(destination_tx)),
+        );
+        // The edge's Go client carries the destination in `:authority`.
+        let request = http::Request::get("http://db.internal:5432")
+            .header(super::super::INTERNAL_TCP_SOURCE_HEADER, "tcp")
+            .body(())
+            .unwrap();
+        let (_response, _send) = client.send_request(request, false).unwrap();
+        let (request, respond) = server.accept().await.unwrap().unwrap();
+        let handling = handle_stream(request, respond, shared);
+        tokio::select! {
+            result = handling => result.unwrap(),
+            _ = std::future::poll_fn(|context| server.poll_closed(context)) => {}
+        }
+        assert_eq!(
+            destination_rx
+                .try_recv()
+                .unwrap()
+                .authority()
+                .unwrap()
+                .as_str(),
+            "db.internal:5432"
+        );
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn http_request_carries_the_host_header() {
+        use super::super::test_support;
+
+        let (mut server, mut client) = test_support::pair().await;
+        let (host_tx, host_rx) = std::sync::mpsc::channel();
+        let shared = test_support::shared(crate::origin::Origin::http(
+            move |request: Request, respond: HttpResponder| {
+                host_tx
+                    .send(request.headers.get(http::header::HOST).cloned())
+                    .unwrap();
+                respond.fail("not answering in this test");
+            },
+        ));
+        // The edge's Go client carries the host in `:authority`, not a Host header.
+        let request = http::Request::get("http://app.example.com/path")
+            .body(())
+            .unwrap();
+        let (_response, _send) = client.send_request(request, true).unwrap();
+        let (request, respond) = server.accept().await.unwrap().unwrap();
+        tokio::select! {
+            result = handle_stream(request, respond, shared) => result.unwrap(),
+            _ = std::future::poll_fn(|context| server.poll_closed(context)) => {}
+        }
+        assert_eq!(
+            host_rx
+                .try_recv()
+                .unwrap()
+                .as_ref()
+                .map(|host| host.to_str().unwrap()),
+            Some("app.example.com")
+        );
+    }
 
     #[test]
     fn h2_status_remapper_maps_switching_protocols_to_ok() {

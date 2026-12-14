@@ -5,6 +5,13 @@
 ### Fixes
 
 - WebSocket and TCP streams no longer hang when the origin stops reading until its own replies are read. Each direction of a stream used to wait while the other one was blocked on a write, so both sides could wait on each other forever.
+- HTTP/2 answers the edge's configuration pushes with cloudflared's reply, `{"lastAppliedVersion":N,"err":null}`. It used to send `latestAppliedVersion` and an empty-string `err`, so the edge could not read which configuration version the connection applied.
+- HTTP/2 stops streaming a response when the edge resets its stream, for example because the visitor closed the page. A response whose body was waiting for data, such as an idle event stream, used to keep its task and the origin body alive until the origin sent more data, possibly forever, and held up shutdown for the whole grace period.
+- Responses that finish while an HTTP/2 connection shuts down reach the edge. libcfd used to drop the connection as soon as the last request finished, before its final frames were sent, so those responses were often cut off.
+- HTTP/2 passes response header values that are not valid UTF-8 (for example Latin-1 file names) to the edge unchanged. Each invalid byte used to be replaced with `U+FFFD`, so visitors received different bytes than the origin sent.
+- TCP streams over HTTP/2 keep the destination port. The request handed to the TCP handler used to carry only the host (`http://db.internal/` instead of `http://db.internal:5432/`), so handlers could not tell which port to connect to; QUIC already kept it.
+- Remote configuration pushes with a version no newer than the one already applied are ignored, as in cloudflared. Each push is handled in its own stream task, so two quick pushes could be applied out of order, leaving the older configuration in place and calling `on_remote_configuration` with it last.
+- HTTP and WebSocket requests over HTTP/2 carry a `Host` header, as they do over QUIC. The edge sends the host only as the HTTP/2 `:authority`, so handlers that route by `Host` found none after a fallback to HTTP/2.
 - When one side of a WebSocket or TCP stream fails, for example because the client disconnected abruptly, the other side is closed too. It used to be left open, so an origin waiting for the client kept the stream and its task alive until the origin gave up on its own, which an idle WebSocket server may never do.
 
 ## 0.4.1
