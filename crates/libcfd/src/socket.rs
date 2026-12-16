@@ -24,7 +24,8 @@
 //!
 //! HTTP/2 edge connections have TCP keep-alive turned on before the callback
 //! runs, so a dead network path ends the connection and libcfd reconnects.
-//! The callback can change or turn off those settings.
+//! TCP sockets also have Nagle's algorithm turned off (`TCP_NODELAY`). The
+//! callback can change or turn off those settings.
 
 use std::io;
 use std::net::SocketAddr;
@@ -136,6 +137,11 @@ fn create(
         SocketKind::Udp => (Type::DGRAM, Protocol::UDP),
     };
     let socket = Socket::new(Domain::for_address(peer), socket_type, Some(protocol))?;
+    // Go turns off Nagle's algorithm on every TCP connection, so cloudflared
+    // sends small HTTP/2 frames at once instead of waiting for an ACK.
+    if kind == SocketKind::Tcp {
+        socket.set_tcp_nodelay(true)?;
+    }
     // Without keep-alive an idle HTTP/2 connection never notices a dead path,
     // because libcfd only writes when the edge sends a request.
     #[cfg(feature = "h2-edge")]
@@ -242,6 +248,17 @@ mod tests {
         assert!(socket.keepalive().unwrap());
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert_eq!(socket.tcp_keepalive_time().unwrap(), EDGE_KEEPALIVE);
+    }
+
+    #[cfg(any(feature = "h2-edge", feature = "quick-tunnel"))]
+    #[tokio::test]
+    async fn tcp_connection_turns_off_nagle() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+
+        let stream = connect_tcp(peer, SocketPurpose::Edge, None).await.unwrap();
+
+        assert!(stream.nodelay().unwrap());
     }
 
     #[cfg(feature = "h2-edge")]

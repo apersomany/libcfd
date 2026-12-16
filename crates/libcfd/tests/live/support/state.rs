@@ -326,7 +326,10 @@ pub async fn quick_tunnel() -> QuickTunnelSession {
     let tunnel = match create_quick_tunnel(&options).await {
         Ok(tunnel) => tunnel,
         Err(error) => {
-            if error.to_string().contains("status 429") {
+            if matches!(
+                error,
+                libcfd::Error::Tunnel(libcfd::tunnel::Error::QuickTunnelStatus { status: 429, .. })
+            ) {
                 start_cooldown();
             }
             panic!("quick tunnel API should create a tunnel: {error}");

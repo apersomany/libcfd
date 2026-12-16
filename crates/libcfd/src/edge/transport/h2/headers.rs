@@ -16,6 +16,9 @@ pub(crate) const RESPONSE_USER_HEADERS: &str = "cf-cloudflared-response-headers"
 pub(crate) const RESPONSE_METADATA_HEADER: &str = "cf-cloudflared-response-meta";
 /// Metadata value cloudflared sets when the response comes from the origin.
 const RESPONSE_METADATA_ORIGIN: &str = r#"{"src":"origin"}"#;
+/// Metadata value cloudflared sets on its own error responses, so the edge
+/// answers the visitor itself instead of passing the response through.
+pub(crate) const RESPONSE_METADATA_CLOUDFLARED: &str = r#"{"src":"cloudflared"}"#;
 /// The internal upgrade header used to classify edge-initiated streams.
 pub(crate) const INTERNAL_UPGRADE_HEADER: &str = "cf-cloudflared-proxy-connection-upgrade";
 pub(crate) const INTERNAL_TCP_SOURCE_HEADER: &str = "cf-cloudflared-proxy-src";
@@ -26,16 +29,16 @@ pub(crate) const CONFIGURATION_UPDATE: &str = "update-configuration";
 const TRACING_INTERNAL_HEADER: &str = "cf-int-cloudflared-tracing";
 
 /// Serializes HTTP/1 headers as `[base64(name):base64(value);]`, exactly like
-/// cloudflared's `SerializeHeaders`.
-pub(crate) fn serialize_headers(headers: &[(String, String)]) -> String {
+/// cloudflared's `SerializeHeaders`, which encodes the raw value bytes.
+pub(crate) fn serialize_headers<N: AsRef<[u8]>, V: AsRef<[u8]>>(headers: &[(N, V)]) -> String {
     let mut output = String::new();
     for (name, value) in headers {
         if !output.is_empty() {
             output.push(';');
         }
-        output.push_str(&encode_base64(name));
+        output.push_str(&encode_base64(name.as_ref()));
         output.push(':');
-        output.push_str(&encode_base64(value));
+        output.push_str(&encode_base64(value.as_ref()));
     }
     output
 }
@@ -62,8 +65,8 @@ pub(crate) fn deserialize_headers(serialized: &str) -> Vec<(String, String)> {
     output
 }
 
-fn encode_base64(input: &str) -> String {
-    base64::engine::general_purpose::STANDARD_NO_PAD.encode(input.as_bytes())
+fn encode_base64(input: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD_NO_PAD.encode(input)
 }
 
 #[cfg(test)]
@@ -77,7 +80,7 @@ fn decode_base64(input: &str) -> Result<String, base64::DecodeError> {
 /// serialization, and response metadata).
 pub(crate) fn encode_response_headers(response: &Response) -> http::HeaderMap {
     let mut headers = http::HeaderMap::new();
-    let mut user_headers: Vec<(String, String)> = Vec::new();
+    let mut user_headers: Vec<(&str, &[u8])> = Vec::new();
     for (name, value) in response.headers.iter() {
         let lower = name.as_str().to_ascii_lowercase();
         if lower == "content-length" {
@@ -87,12 +90,8 @@ pub(crate) fn encode_response_headers(response: &Response) -> http::HeaderMap {
             headers.insert(TRACING_INTERNAL_HEADER, value.clone());
             continue;
         }
-        let value_text = match value.to_str() {
-            Ok(text) => text.to_string(),
-            Err(_) => String::from_utf8_lossy(value.as_bytes()).to_string(),
-        };
         if !is_control_response_header(&lower) || is_websocket_client_header(&lower) {
-            user_headers.push((name.as_str().to_string(), value_text));
+            user_headers.push((name.as_str(), value.as_bytes()));
         }
     }
     if !user_headers.is_empty() {
@@ -136,7 +135,7 @@ mod tests {
 
     #[test]
     fn header_serialization_handles_empty_input() {
-        assert_eq!(serialize_headers(&[]), "");
+        assert_eq!(serialize_headers::<&str, &str>(&[]), "");
         assert!(deserialize_headers("").is_empty());
     }
 
@@ -186,6 +185,29 @@ mod tests {
         assert!(user.contains(&("content-length".to_string(), "5".to_string())));
         assert!(user.contains(&("content-type".to_string(), "text/plain".to_string())));
         assert!(user.contains(&("upgrade".to_string(), "websocket".to_string())));
+    }
+
+    #[test]
+    fn response_headers_keep_non_utf8_values_byte_for_byte() {
+        let value = b"caf\xe9";
+        let mut origin_headers = http::HeaderMap::new();
+        origin_headers.insert("x-name", http::HeaderValue::from_bytes(value).unwrap());
+        let response = Response::new(
+            http::StatusCode::OK,
+            origin_headers,
+            crate::origin::Body::empty(),
+        );
+        let headers = encode_response_headers(&response);
+        let serialized = headers
+            .get(RESPONSE_USER_HEADERS)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let (_, encoded_value) = serialized.split_once(':').unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(encoded_value)
+            .unwrap();
+        assert_eq!(decoded, value);
     }
 
     #[test]

@@ -99,114 +99,127 @@ impl H2EdgeConnection {
     /// while draining streams within the grace period before aborting and
     /// joining remaining tasks. Dropping the future aborts its tasks and drops
     /// the underlying connection without graceful cleanup.
-    pub(crate) async fn serve(mut self, shared: Arc<H2Shared>) -> Result<()> {
-        let (registration_tx, mut registration_rx) = tokio::sync::oneshot::channel();
-        let mut registration_tx = Some(registration_tx);
-        let mut control_task: Option<crate::edge::OwnedTask<()>> = None;
-        let mut registration_done = false;
-        let mut unregistering = false;
-        let mut control_joined = false;
-        let mut stream_tasks: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
-        let registration_timeout = tokio::time::sleep(control::RPC_TIMEOUT);
-        tokio::pin!(registration_timeout);
-        let result = loop {
-            tokio::select! {
-                request = self.connection.accept() => {
-                    match request {
-                        Some(Ok((request, mut respond))) => {
-                            if classify(request.headers()) == StreamType::Control {
-                                if control_task.is_none() {
-                                    let shared = shared.clone();
-                                    let registration_tx = registration_tx.take().expect("control stream handled once");
-                                    control_task = Some(crate::edge::OwnedTask::spawn(async move {
-                                        register::handle_control_stream(request, respond, shared, registration_tx).await
-                                    }));
-                                } else {
-                                    let _ = respond.send_response(
-                                        http::Response::builder().status(400).body(()).unwrap(),
-                                        true,
-                                    );
-                                }
-                            } else {
+    pub(crate) async fn serve(self, shared: Arc<H2Shared>) -> Result<()> {
+        serve_connection(self.connection, shared).await
+    }
+}
+
+/// Serves an HTTP/2 edge connection; see [`H2EdgeConnection::serve`].
+async fn serve_connection<T>(
+    mut connection: h2::server::Connection<T, Bytes>,
+    shared: Arc<H2Shared>,
+) -> Result<()>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (registration_tx, mut registration_rx) = tokio::sync::oneshot::channel();
+    let mut registration_tx = Some(registration_tx);
+    let mut control_task: Option<crate::edge::OwnedTask<()>> = None;
+    let mut registration_done = false;
+    let mut unregistering = false;
+    let mut control_joined = false;
+    let mut stream_tasks: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
+    let registration_timeout = tokio::time::sleep(control::RPC_TIMEOUT);
+    tokio::pin!(registration_timeout);
+    let result = loop {
+        tokio::select! {
+            request = connection.accept() => {
+                match request {
+                    Some(Ok((request, mut respond))) => {
+                        if classify(request.headers()) == StreamType::Control {
+                            if control_task.is_none() {
                                 let shared = shared.clone();
-                                stream_tasks.spawn(async move {
-                                    streams::handle_stream(request, respond, shared).await
-                                });
+                                let registration_tx = registration_tx.take().expect("control stream handled once");
+                                control_task = Some(crate::edge::OwnedTask::spawn(async move {
+                                    register::handle_control_stream(request, respond, shared, registration_tx).await
+                                }));
+                            } else {
+                                let _ = respond.send_response(
+                                    http::Response::builder().status(400).body(()).unwrap(),
+                                    true,
+                                );
                             }
-                        }
-                        Some(Err(error)) => {
-                            break Err(Error::h2(format!("connection error: {error}")));
-                        }
-                        None => {
-                            break Ok(());
-                        }
-                    }
-                }
-                result = &mut registration_rx, if !registration_done => {
-                    registration_done = true;
-                    match result {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => {
-                            break Err(error);
-                        }
-                        Err(_) => {
-                            break Err(Error::h2("control stream ended before registration"));
+                        } else {
+                            let shared = shared.clone();
+                            stream_tasks.spawn(async move {
+                                streams::handle_stream(request, respond, shared).await
+                            });
                         }
                     }
-                }
-                _ = &mut registration_timeout, if !registration_done => {
-                    break Err(Error::h2("registration timed out"));
-                }
-                _ = shared.shutdown.notified(), if !unregistering => {
-                    // The edge routes requests here until it processes unregister, so keep accepting until it answers.
-                    unregistering = true;
-                    shared.control_shutdown.fire();
-                    if control_task.is_none() {
+                    Some(Err(error)) => {
+                        break Err(Error::h2(format!("connection error: {error}")));
+                    }
+                    None => {
                         break Ok(());
                     }
                 }
-                _ = async { control_task.as_mut().expect("unregistering control task").await }, if unregistering => {
-                    control_joined = true;
-                    break Ok(());
-                }
-                joined = stream_tasks.join_next(), if !stream_tasks.is_empty() => {
-                    if let Some(Ok(Err(error))) = joined {
-                        tracing::debug!(%error, "request stream failed");
+            }
+            result = &mut registration_rx, if !registration_done => {
+                registration_done = true;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        break Err(error);
+                    }
+                    Err(_) => {
+                        break Err(Error::h2("control stream ended before registration"));
                     }
                 }
             }
-        };
-        shared.control_shutdown.fire();
-        if shared.shutdown.is_fired() {
-            self.connection.graceful_shutdown();
-            let drain = async {
-                while stream_tasks.join_next().await.is_some() {}
-                if !control_joined && let Some(task) = control_task.as_mut() {
-                    let _ = task.await;
-                    control_joined = true;
+            _ = &mut registration_timeout, if !registration_done => {
+                break Err(Error::h2("registration timed out"));
+            }
+            _ = shared.shutdown.notified(), if !unregistering => {
+                // The edge routes requests here until it processes unregister, so keep accepting until it answers.
+                unregistering = true;
+                shared.control_shutdown.fire();
+                if control_task.is_none() {
+                    break Ok(());
                 }
-            };
-            tokio::pin!(drain);
-            // The connection must still be driven while streams and unregister use it.
-            let _ = tokio::time::timeout(shared.grace_period, async {
-                tokio::select! {
-                    _ = &mut drain => {}
-                    _ = std::future::poll_fn(|context| self.connection.poll_closed(context)) => {}
+            }
+            _ = async { control_task.as_mut().expect("unregistering control task").await }, if unregistering => {
+                control_joined = true;
+                break Ok(());
+            }
+            joined = stream_tasks.join_next(), if !stream_tasks.is_empty() => {
+                if let Some(Ok(Err(error))) = joined {
+                    tracing::debug!(%error, "request stream failed");
                 }
-            })
-            .await;
-        }
-        stream_tasks.abort_all();
-        while stream_tasks.join_next().await.is_some() {}
-        if let Some(mut task) = control_task {
-            // A completed JoinHandle must not be polled twice.
-            if !control_joined {
-                task.abort();
-                let _ = (&mut task).await;
             }
         }
-        result
+    };
+    shared.control_shutdown.fire();
+    if shared.shutdown.is_fired() {
+        connection.graceful_shutdown();
+        let drain = async {
+            while stream_tasks.join_next().await.is_some() {}
+            if !control_joined && let Some(task) = control_task.as_mut() {
+                let _ = task.await;
+                control_joined = true;
+            }
+        };
+        tokio::pin!(drain);
+        // The connection must still be driven while streams and unregister use it.
+        let _ = tokio::time::timeout(shared.grace_period, async {
+            tokio::select! {
+                _ = &mut drain => {}
+                _ = std::future::poll_fn(|context| connection.poll_closed(context)) => return,
+            }
+            // Finished streams only buffered their last frames; flush them and the final GOAWAY.
+            let _ = std::future::poll_fn(|context| connection.poll_closed(context)).await;
+        })
+        .await;
     }
+    stream_tasks.abort_all();
+    while stream_tasks.join_next().await.is_some() {}
+    if let Some(mut task) = control_task {
+        // A completed JoinHandle must not be polled twice.
+        if !control_joined {
+            task.abort();
+            let _ = (&mut task).await;
+        }
+    }
+    result
 }
 
 /// Which kind of edge stream a request is, per cloudflared's
@@ -230,7 +243,11 @@ fn classify(headers: &http::HeaderMap) -> StreamType {
         WEBSOCKET_UPGRADE => return StreamType::Websocket,
         _ => {}
     }
-    if headers.contains_key(INTERNAL_TCP_SOURCE_HEADER) {
+    // Like Go's `Header.Get(..) != ""`: an empty value does not make a TCP stream.
+    if headers
+        .get(INTERNAL_TCP_SOURCE_HEADER)
+        .is_some_and(|value| !value.is_empty())
+    {
         return StreamType::Tcp;
     }
     if upgrade == CONTROL_STREAM_UPGRADE {
@@ -239,12 +256,101 @@ fn classify(headers: &http::HeaderMap) -> StreamType {
     StreamType::Http
 }
 
+/// An in-memory HTTP/2 edge for tests: libcfd serves, the test drives the
+/// edge's client side.
+#[cfg(all(test, feature = "quick-tunnel"))]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) fn shared(origin: Origin) -> Arc<H2Shared> {
+        Arc::new(H2Shared {
+            tunnel: Arc::new(Tunnel::quick(crate::tunnel::sample_quick_tunnel())),
+            origin: Arc::new(origin),
+            registration_options: Arc::new(RegistrationOptions::default()),
+            configuration_json: Arc::new(Vec::new()),
+            configuration_handler: Arc::new(EdgeConfigurationHandler::new(None)),
+            shutdown: Arc::new(Event::new()),
+            control_shutdown: Arc::new(Event::new()),
+            registered: Event::new(),
+            grace_period: Duration::from_secs(5),
+        })
+    }
+
+    /// Returns libcfd's server connection and the edge's client handle; the
+    /// client connection is driven by a spawned task.
+    pub(crate) async fn pair() -> (
+        h2::server::Connection<tokio::io::DuplexStream, Bytes>,
+        h2::client::SendRequest<Bytes>,
+    ) {
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let server = tokio::spawn(h2::server::handshake(server_io));
+        let (client, connection) = h2::client::handshake(client_io).await.unwrap();
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        (server.await.unwrap().unwrap(), client)
+    }
+
+    /// Reads a whole response body, releasing flow control as it goes.
+    pub(crate) async fn read_body(
+        mut body: h2::RecvStream,
+    ) -> std::result::Result<Vec<u8>, h2::Error> {
+        let mut data = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk?;
+            let _ = body.flow_control().release_capacity(chunk.len());
+            data.extend_from_slice(&chunk);
+        }
+        Ok(data)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn headers() -> http::HeaderMap {
         http::HeaderMap::new()
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn responses_finished_during_shutdown_reach_the_edge() {
+        use crate::origin::{Body, HttpResponder, Request, Response};
+
+        // Whether the drain or the connection is polled first is random, so
+        // repeat to catch a lost response reliably.
+        for _ in 0..32 {
+            let (server, mut client) = test_support::pair().await;
+            let (responder_tx, responder_rx) = std::sync::mpsc::channel();
+            let shared =
+                test_support::shared(Origin::http(move |_: Request, respond: HttpResponder| {
+                    responder_tx.send(respond).unwrap();
+                }));
+            let serving = tokio::spawn(serve_connection(server, shared.clone()));
+            let request = http::Request::get("http://localhost/").body(()).unwrap();
+            let (response, _send) = client.send_request(request, true).unwrap();
+            let respond = loop {
+                if let Ok(respond) = responder_rx.try_recv() {
+                    break respond;
+                }
+                tokio::task::yield_now().await;
+            };
+            shared.shutdown.fire();
+            respond.send(Response::new(
+                http::StatusCode::OK,
+                http::HeaderMap::new(),
+                Body::from_bytes(b"in-flight".to_vec()),
+            ));
+            let body = tokio::time::timeout(Duration::from_secs(5), async {
+                let response = response.await?;
+                test_support::read_body(response.into_body()).await
+            })
+            .await
+            .expect("response timed out");
+            assert_eq!(body.expect("response was cut off"), b"in-flight");
+            serving.await.unwrap().unwrap();
+        }
     }
 
     #[test]
@@ -274,6 +380,16 @@ mod tests {
         let mut headers = headers();
         headers.insert(INTERNAL_TCP_SOURCE_HEADER, "127.0.0.1".parse().unwrap());
         assert_eq!(classify(&headers), StreamType::Tcp);
+    }
+
+    #[test]
+    fn h2_classifier_ignores_an_empty_tcp_source() {
+        let mut headers = headers();
+        headers.insert(
+            INTERNAL_TCP_SOURCE_HEADER,
+            http::HeaderValue::from_static(""),
+        );
+        assert_eq!(classify(&headers), StreamType::Http);
     }
 
     #[test]

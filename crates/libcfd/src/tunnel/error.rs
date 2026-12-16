@@ -10,6 +10,17 @@ pub enum Error {
     #[cfg(feature = "quick-tunnel")]
     #[error("quick tunnel API error: {0}")]
     QuickTunnelApi(String),
+    /// The quick tunnel HTTP API answered with an HTTP error status, such as
+    /// 429 when it is rate-limiting this address.
+    #[cfg(feature = "quick-tunnel")]
+    #[error("quick tunnel API returned status {status}: {message}")]
+    QuickTunnelStatus {
+        /// The HTTP status code.
+        status: u16,
+        /// The start of the response body, decoded as UTF-8 with invalid
+        /// bytes replaced and control characters escaped.
+        message: String,
+    },
     /// The quick tunnel HTTP API response could not be parsed.
     #[cfg(feature = "quick-tunnel")]
     #[error("quick tunnel API response was malformed: {0}")]

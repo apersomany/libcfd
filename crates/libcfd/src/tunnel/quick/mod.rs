@@ -11,6 +11,9 @@ use crate::socket::ConfigureSocket;
 
 use super::parse_tunnel_identifier;
 
+/// Longest run of server-supplied text kept in an error message.
+const MAXIMUM_ERROR_TEXT_CHARS: usize = 512;
+
 /// Default quick tunnel service (trycloudflare.com).
 pub const DEFAULT_QUICK_SERVICE_URL: &str = "https://api.trycloudflare.com";
 
@@ -155,13 +158,39 @@ pub async fn create_quick_tunnel(options: &QuickTunnelOptions) -> Result<QuickTu
         options.configure_socket.as_ref(),
     )
     .await?;
+    parse_api_response(status, &body)
+}
+
+/// Checks the HTTP status of a quick tunnel API response, then decodes it.
+fn parse_api_response(status: u16, body: &[u8]) -> Result<QuickTunnel> {
     if status >= 300 {
-        let message = String::from_utf8_lossy(&body);
-        return Err(Error::quick_tunnel_api(format!(
-            "service returned status {status}: {message}"
-        )));
+        // Enough bytes for the longest kept excerpt plus one more character,
+        // so a large body is not decoded in full.
+        let excerpt = &body[..body.len().min(MAXIMUM_ERROR_TEXT_CHARS * 4 + 4)];
+        return Err(Error::Tunnel(crate::tunnel::Error::QuickTunnelStatus {
+            status,
+            message: error_text(&String::from_utf8_lossy(excerpt)),
+        }));
     }
-    parse_response(&body)
+    parse_response(body)
+}
+
+/// Keeps server-supplied text short and escapes its control characters, so
+/// an error message cannot carry forged log lines or terminal escapes.
+fn error_text(text: &str) -> String {
+    let mut excerpt = String::new();
+    for (index, character) in text.chars().enumerate() {
+        if index == MAXIMUM_ERROR_TEXT_CHARS {
+            excerpt.push_str("...");
+            break;
+        }
+        if character.is_control() {
+            excerpt.extend(character.escape_default());
+        } else {
+            excerpt.push(character);
+        }
+    }
+    excerpt
 }
 
 /// Validates and decodes a quick tunnel API response body.
@@ -172,7 +201,7 @@ pub(crate) fn parse_response(body: &[u8]) -> Result<QuickTunnel> {
         let message = data
             .errors
             .first()
-            .map(|error| format!("{}: {}", error.code, error.message))
+            .map(|error| format!("{}: {}", error.code, error_text(&error.message)))
             .unwrap_or_else(|| "unknown error".into());
         return Err(Error::quick_tunnel_api(message));
     }
@@ -182,6 +211,15 @@ pub(crate) fn parse_response(body: &[u8]) -> Result<QuickTunnel> {
     if result.identifier.is_empty() || result.hostname.is_empty() {
         return Err(Error::quick_tunnel_response(
             "response result is missing id or hostname",
+        ));
+    }
+    let bare_hostname = result
+        .hostname
+        .strip_prefix("https://")
+        .unwrap_or(&result.hostname);
+    if rustls_pki_types::DnsName::try_from(bare_hostname).is_err() {
+        return Err(Error::quick_tunnel_response(
+            "response hostname is not a DNS name",
         ));
     }
     Ok(QuickTunnel {
@@ -243,6 +281,75 @@ mod tests {
             br#"{"success":true,"result":{"name":"","account_tag":"a","secret":"c2VjcmV0"}}"#;
         let error = parse_response(body).unwrap_err();
         assert!(error.to_string().contains("id or hostname"), "{error}");
+    }
+
+    #[test]
+    fn quick_response_rejects_hostname_that_is_not_a_dns_name() {
+        let response = |hostname: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "success": true,
+                "result": {
+                    "id": "6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f",
+                    "hostname": hostname,
+                    "account_tag": "a",
+                    "secret": "c2VjcmV0",
+                }
+            }))
+            .unwrap()
+        };
+        for hostname in [
+            "random.trycloudflare.com\r\nINFO forged",
+            "random.trycloudflare.com/path",
+            "user@random.trycloudflare.com",
+            "random trycloudflare com",
+            "https://",
+        ] {
+            assert!(
+                parse_response(&response(hostname)).is_err(),
+                "accepted {hostname:?}"
+            );
+        }
+        for hostname in [
+            "random.trycloudflare.com",
+            "https://random.trycloudflare.com",
+        ] {
+            let tunnel = parse_response(&response(hostname)).unwrap();
+            assert_eq!(tunnel.url(), "https://random.trycloudflare.com");
+        }
+    }
+
+    #[test]
+    fn quick_response_error_status_is_typed() {
+        let error = parse_api_response(429, b"rate limited").unwrap_err();
+        match error {
+            Error::Tunnel(crate::tunnel::Error::QuickTunnelStatus { status, message }) => {
+                assert_eq!(status, 429);
+                assert_eq!(message, "rate limited");
+            }
+            other => panic!("expected the HTTP status, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn quick_api_error_text_is_bounded_and_escaped() {
+        let mut body = b"denied\r\nINFO forged log line \x1b[2J".to_vec();
+        body.resize(MAXIMUM_ERROR_TEXT_CHARS * 4, b'x');
+        let status = parse_api_response(500, &body).unwrap_err().to_string();
+        let payload =
+            br#"{"success":false,"errors":[{"code":1,"message":"no\r\nINFO forged\u001b[2J"}]}"#;
+        let api = parse_response(payload).unwrap_err().to_string();
+        for message in [&status, &api] {
+            assert!(
+                !message.chars().any(char::is_control),
+                "control characters in {message:?}"
+            );
+            assert!(message.contains("INFO forged"), "{message}");
+        }
+        assert!(
+            status.len() < MAXIMUM_ERROR_TEXT_CHARS + 128,
+            "{}",
+            status.len()
+        );
     }
 
     #[test]

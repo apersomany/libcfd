@@ -9,8 +9,10 @@ use libcfd_rpc::quic::{
     HTTP_METHOD_KEY, HTTP_STATUS_KEY, PROTOCOL_V1, RPC_STREAM_PROTOCOL_SIGNATURE,
     read_connect_request, write_connect_response,
 };
+use libcfd_rpc::{AsyncStream, CloudflaredHandler};
 
 use crate::edge::configuration::EdgeConfigurationHandler;
+use crate::edge::control::RPC_TIMEOUT;
 use crate::edge::transport::quic::{QuicConnection, QuicStream};
 use crate::error::{Error, Result};
 use crate::origin::{
@@ -21,12 +23,12 @@ use crate::origin::{
 const HEADER_KEY_PREFIX: &str = "HttpHeader:";
 /// Max bytes drained from an unread request body after the handler returns.
 const DRAIN_LIMIT: u64 = 256 * 1024;
+/// Max time spent draining an unread request body after the handler returns.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Accepts incoming streams and dispatches each new data stream to a
 /// per-request task. The control stream (id 0) is never yielded by
-/// `accept_stream`. Completed streams are removed from the active set so it
-/// stays bounded. Once `stop_accepting` fires, in-flight streams get the
+/// `accept_stream`. A stream is released once its last handle drops. Once `stop_accepting` fires, in-flight streams get the
 /// grace period to finish.
 pub(crate) async fn serve_requests(
     connection: Arc<QuicConnection>,
@@ -54,19 +56,11 @@ pub(crate) async fn serve_requests(
             accepted = connection.accept_stream() => {
                 match accepted {
                     Ok(Some(stream)) => {
-                        let stream_id = stream.id();
                         let origin = origin.clone();
                         let configuration_handler = configuration_handler.clone();
-                        let connection = connection.clone();
                         tasks.spawn(async move {
-                            let result = serve_stream(
-                                origin.as_ref(),
-                                configuration_handler.as_ref(),
-                                stream,
-                            )
-                            .await;
-                            connection.release(stream_id);
-                            result
+                            serve_stream(origin.as_ref(), configuration_handler.as_ref(), stream)
+                                .await
                         });
                     }
                     Ok(None) => {
@@ -229,12 +223,31 @@ async fn handle_quic_tcp(
 /// remotely managed tunnel configuration (and UDP session methods, which
 /// libcfd answers with an error).
 async fn handle_rpc_stream(
-    mut stream: QuicStream,
+    stream: QuicStream,
     configuration_handler: &EdgeConfigurationHandler,
 ) -> Result<()> {
-    libcfd_rpc::serve_cloudflared(&mut stream, configuration_handler)
-        .await
-        .map_err(Error::from)
+    let result = serve_rpc_stream(stream.clone(), configuration_handler, RPC_TIMEOUT).await;
+    // cloudflared closes the RPC stream gracefully however the exchange ended.
+    stream.finish();
+    result
+}
+
+/// Serves an edge RPC stream for at most `timeout`, then lets it close, as
+/// cloudflared bounds each edge RPC stream by its RPC timeout. Otherwise a
+/// stream the edge leaves open holds a task and an incoming-stream slot for
+/// the rest of the connection.
+async fn serve_rpc_stream<S: AsyncStream>(
+    mut stream: S,
+    handler: &impl CloudflaredHandler,
+    timeout: Duration,
+) -> Result<()> {
+    match tokio::time::timeout(timeout, libcfd_rpc::serve_cloudflared(&mut stream, handler)).await {
+        Ok(result) => result.map_err(Error::from),
+        Err(_) => {
+            tracing::debug!("closing edge RPC stream after {timeout:?}");
+            Ok(())
+        }
+    }
 }
 
 async fn write_stream_error(stream: &QuicStream, message: &str) -> Result<()> {
@@ -263,7 +276,13 @@ fn build_request(connect: &ConnectRequest, body: Body) -> Result<Request> {
     let mut headers = http::HeaderMap::new();
     for (key, value) in &connect.metadata {
         if key == HTTP_METHOD_KEY {
-            method = http::Method::from_bytes(value.as_bytes()).unwrap_or(http::Method::GET);
+            // Like Go's `http.NewRequest`, an empty method means GET and an invalid one fails the request.
+            method = if value.is_empty() {
+                http::Method::GET
+            } else {
+                http::Method::from_bytes(value.as_bytes())
+                    .map_err(|_| Error::quic(format!("invalid request method {value:?}")))?
+            };
         } else if key == HTTP_HOST_KEY
             && let Ok(header_value) = http::HeaderValue::from_str(value)
         {
@@ -302,42 +321,47 @@ fn encode_response_metadata(response: &Response) -> Vec<(String, String)> {
 }
 
 async fn drain_unread(stream: QuicStream) {
-    let mut drain = stream;
+    let mut drain = stream.clone();
+    if !drain_within_limits(&mut drain, DRAIN_TIMEOUT).await {
+        // Stop the read side so abandoned uploads beyond the drain limit do not hold the flow-control window open (cloudflared cancels the stream too).
+        stream.stop_read();
+    }
+}
+
+/// Reads and discards what is left of a request body within the byte, read
+/// count and time limits. Returns whether the body ended within them.
+async fn drain_within_limits<R: futures_util::io::AsyncRead + Unpin>(
+    drain: &mut R,
+    timeout: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut buffer = [0u8; 8192];
     let mut total: u64 = 0;
     let mut read = 0;
-    let mut gave_up = false;
     loop {
-        let result = tokio::time::timeout(DRAIN_TIMEOUT, drain.read(&mut buffer)).await;
+        let result = tokio::time::timeout_at(deadline, drain.read(&mut buffer)).await;
         match result {
-            Ok(Ok(0)) => break,
+            Ok(Ok(0)) => return true,
             Ok(Ok(bytes_read)) => {
                 total = total.saturating_add(bytes_read as u64);
                 if total >= DRAIN_LIMIT {
-                    gave_up = true;
-                    break;
+                    return false;
                 }
             }
-            Ok(Err(_)) | Err(_) => {
-                gave_up = true;
-                break;
-            }
+            Ok(Err(_)) | Err(_) => return false,
         }
         read += 1;
         if read > 4096 {
-            gave_up = true;
-            break;
+            return false;
         }
-    }
-    if gave_up {
-        // Stop the read side so abandoned uploads beyond the drain limit do not hold the flow-control window open (cloudflared cancels the stream too).
-        drain.stop_read();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
 
     fn http_request() -> ConnectRequest {
         ConnectRequest {
@@ -358,6 +382,65 @@ mod tests {
         assert_eq!(request.uri, "http://example.com/path");
         assert_eq!(request.headers[http::header::HOST], "example.com");
         assert_eq!(request.headers["content-type"], "text/plain");
+    }
+
+    #[test]
+    fn build_request_rejects_an_invalid_method() {
+        let mut connect = http_request();
+        connect.metadata[0].1 = "GET /other".into();
+        assert!(build_request(&connect, Body::empty()).is_err());
+
+        connect.metadata[0].1 = String::new();
+        let request = build_request(&connect, Body::empty()).unwrap();
+        assert_eq!(request.method, http::Method::GET);
+    }
+
+    #[tokio::test]
+    async fn rpc_stream_left_open_by_the_edge_is_closed_after_the_timeout() {
+        use tokio_util::compat::TokioAsyncReadCompatExt;
+
+        let (connector, edge) = tokio::io::duplex(64 * 1024);
+        let handler = EdgeConfigurationHandler::new(None);
+        let serving = serve_rpc_stream(connector.compat(), &handler, Duration::from_millis(100));
+        let edge_session = async {
+            let mut client = libcfd_rpc::RpcClient::new(edge.compat());
+            client.bootstrap().await.unwrap();
+            // The edge keeps the stream open without further calls.
+            std::future::pending::<()>().await;
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = serving => result,
+                () = edge_session => unreachable!(),
+            }
+        })
+        .await;
+        assert!(
+            matches!(outcome, Ok(Ok(()))),
+            "an idle edge RPC stream must be released after the timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn draining_a_slowly_sent_body_stops_after_a_bounded_time() {
+        use tokio::io::AsyncWriteExt as _;
+        use tokio_util::compat::TokioAsyncReadCompatExt;
+
+        let (connector, mut edge) = tokio::io::duplex(64 * 1024);
+        // One byte well inside each per-read timeout, for as long as the drain reads.
+        tokio::spawn(async move {
+            while edge.write_all(b"x").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let mut connector = connector.compat();
+        let reached_end = tokio::time::timeout(
+            TEST_DRAIN_TIMEOUT * 10,
+            drain_within_limits(&mut connector, TEST_DRAIN_TIMEOUT),
+        )
+        .await
+        .expect("a slowly sent body kept the drain running");
+        assert!(!reached_end);
     }
 
     #[test]

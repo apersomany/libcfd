@@ -129,6 +129,10 @@ mod tests {
         #[cfg(feature = "quick-tunnel")]
         errors.extend([
             Error::Tunnel(crate::tunnel::Error::QuickTunnelApi("rate limited".into())),
+            Error::Tunnel(crate::tunnel::Error::QuickTunnelStatus {
+                status: 429,
+                message: "slow down".into(),
+            }),
             Error::Tunnel(crate::tunnel::Error::QuickTunnelResponse("bad json".into())),
             Error::Tunnel(crate::tunnel::Error::QuickTunnelRequest(
                 std::io::Error::other("dns"),

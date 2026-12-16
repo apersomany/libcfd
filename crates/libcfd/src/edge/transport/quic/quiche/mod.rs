@@ -5,7 +5,7 @@ mod tls;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Waker;
 use std::time::Duration;
 
@@ -26,8 +26,8 @@ pub(crate) struct Inner {
     pub(crate) connection: quiche::Connection,
     pub(crate) read_wakers: HashMap<u64, Waker>,
     pub(crate) write_wakers: HashMap<u64, Waker>,
-    /// Streams already handed to the serve loop; the control stream (id 0)
-    /// is served by the RPC client, not the request path.
+    /// Streams handed to the serve loop and still held; the control stream
+    /// (id 0) is served by the RPC client, not the request path.
     pub(crate) accepted: HashSet<u64>,
     pub(crate) established: bool,
     pub(crate) closed: bool,
@@ -40,12 +40,25 @@ pub(crate) struct QuicConnection {
     pub(crate) inner: Arc<Mutex<Inner>>,
     notify: Arc<Notify>,
     sequence_tx: watch::Sender<u64>,
+    socket: Arc<UdpSocket>,
     driver: crate::edge::OwnedTask<()>,
 }
 
 impl Drop for QuicConnection {
     fn drop(&mut self) {
-        self.close();
+        // The driver dies with the connection, so send the CONNECTION_CLOSE
+        // here; otherwise the edge keeps routing to this connection until its
+        // idle timeout. Closing and flushing under one lock keeps the driver
+        // from draining the packet and then being aborted before sending it.
+        self.driver.abort();
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.close_locked(&mut guard);
+        let mut packet = [0u8; MAXIMUM_DATAGRAM_SIZE as usize];
+        while let Ok((written, send_information)) = guard.connection.send(&mut packet) {
+            let _ = self
+                .socket
+                .try_send_to(&packet[..written], send_information.to);
+        }
     }
 }
 
@@ -56,11 +69,11 @@ impl QuicConnection {
         ca_certificate_pem: Option<&[u8]>,
         configure_socket: Option<&ConfigureSocket>,
     ) -> Result<QuicConnection> {
-        let socket = UdpSocket::from_std(socket::bind_udp(
+        let socket = Arc::new(UdpSocket::from_std(socket::bind_udp(
             peer,
             SocketPurpose::Edge,
             configure_socket,
-        )?)?;
+        )?)?);
         socket.connect(peer).await?;
         let local = socket.local_addr()?;
 
@@ -109,7 +122,7 @@ impl QuicConnection {
         let (sequence_tx, _) = watch::channel(0u64);
 
         let driver = crate::edge::OwnedTask::spawn(drive(
-            socket,
+            socket.clone(),
             inner.clone(),
             notify.clone(),
             sequence_tx.clone(),
@@ -119,6 +132,7 @@ impl QuicConnection {
             inner,
             notify,
             sequence_tx,
+            socket,
             driver,
         };
         connection.wait_established().await?;
@@ -180,12 +194,6 @@ impl QuicConnection {
         }
     }
 
-    /// Frees a stream from the accepted set once its serve task completes, so
-    /// the set stays bounded over the connection's lifetime.
-    pub(crate) fn release(&self, identifier: u64) {
-        self.inner.lock().unwrap().accepted.remove(&identifier);
-    }
-
     /// The reason the connection closed, if it has.
     pub(crate) fn close_reason(&self) -> Option<String> {
         self.inner.lock().unwrap().close_reason.clone()
@@ -211,7 +219,11 @@ impl QuicConnection {
 
     /// Gracefully closes the connection.
     pub(crate) fn close(&self) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.close_locked(&mut guard);
+    }
+
+    fn close_locked(&self, guard: &mut Inner) {
         let _ = guard.connection.close(true, 0x00, b"");
         guard.closed = true;
         for waker in guard.read_wakers.values() {
@@ -231,7 +243,7 @@ impl QuicConnection {
 const WRITER_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(crate) async fn drive(
-    socket: UdpSocket,
+    socket: Arc<UdpSocket>,
     inner: Arc<Mutex<Inner>>,
     notify: Arc<Notify>,
     sequence_tx: watch::Sender<u64>,

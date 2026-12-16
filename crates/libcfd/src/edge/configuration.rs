@@ -1,7 +1,6 @@
 //! Remotely managed tunnel configuration pushed by the edge.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 
@@ -27,7 +26,9 @@ pub struct RemoteConfiguration {
 /// pushes and forwards them to the consumer callback.
 pub(crate) struct EdgeConfigurationHandler {
     on_configuration: Option<Arc<dyn Fn(RemoteConfiguration) + Send + Sync>>,
-    applied: AtomicI32,
+    /// The last applied version; held while applying so pushes handled by
+    /// concurrent stream tasks apply in version order.
+    applied: Mutex<i32>,
 }
 
 impl EdgeConfigurationHandler {
@@ -36,7 +37,7 @@ impl EdgeConfigurationHandler {
     ) -> Self {
         Self {
             on_configuration,
-            applied: AtomicI32::new(-1),
+            applied: Mutex::new(-1),
         }
     }
 }
@@ -47,9 +48,20 @@ impl CloudflaredHandler for EdgeConfigurationHandler {
         version: i32,
         configuration: &[u8],
     ) -> UpdateConfigurationResponse {
+        let mut applied = self
+            .applied
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Like cloudflared, a version that is not newer than the applied one is ignored.
+        if version <= *applied {
+            return UpdateConfigurationResponse {
+                latest_applied_version: *applied,
+                error: String::new(),
+            };
+        }
         match parse_remote_configuration(version, configuration) {
             Ok(remote) => {
-                self.applied.store(version, Ordering::SeqCst);
+                *applied = version;
                 tracing::info!(version, hostnames = ?remote.hostnames, "edge pushed remote configuration");
                 if let Some(on_configuration) = &self.on_configuration {
                     on_configuration(remote);
@@ -65,7 +77,7 @@ impl CloudflaredHandler for EdgeConfigurationHandler {
                     "ignoring unparseable remote configuration: {error}"
                 );
                 UpdateConfigurationResponse {
-                    latest_applied_version: self.applied.load(Ordering::SeqCst),
+                    latest_applied_version: *applied,
                     error,
                 }
             }
@@ -170,5 +182,39 @@ mod tests {
         assert_eq!(invalid_after_valid.latest_applied_version, 3);
         assert!(!invalid_after_valid.error.is_empty());
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn edge_configuration_handler_ignores_versions_not_newer_than_applied() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        let handler = EdgeConfigurationHandler::new(Some(Arc::new(move |config| {
+            seen_clone.lock().unwrap().push(config);
+        })));
+        let newer =
+            br#"{"ingress":[{"hostname":"new.example.com","service":"http://localhost:1"}]}"#;
+        let older =
+            br#"{"ingress":[{"hostname":"old.example.com","service":"http://localhost:1"}]}"#;
+
+        // Pushes run in separate stream tasks, so they can be handled out of order.
+        assert_eq!(
+            handler
+                .update_configuration(6, newer)
+                .latest_applied_version,
+            6
+        );
+        let stale = handler.update_configuration(5, older);
+        assert_eq!(stale.latest_applied_version, 6);
+        assert!(stale.error.is_empty());
+        let repeated = handler.update_configuration(6, newer);
+        assert_eq!(repeated.latest_applied_version, 6);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            1,
+            "stale or repeated pushes reached the callback"
+        );
+        assert_eq!(seen[0].hostnames, vec!["new.example.com"]);
     }
 }
