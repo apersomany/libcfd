@@ -322,7 +322,7 @@ fn encode_response_metadata(response: &Response) -> Vec<(String, String)> {
 
 async fn drain_unread(stream: QuicStream) {
     let mut drain = stream.clone();
-    if !drain_within_limits(&mut drain).await {
+    if !drain_within_limits(&mut drain, DRAIN_TIMEOUT).await {
         // Stop the read side so abandoned uploads beyond the drain limit do not hold the flow-control window open (cloudflared cancels the stream too).
         stream.stop_read();
     }
@@ -330,8 +330,11 @@ async fn drain_unread(stream: QuicStream) {
 
 /// Reads and discards what is left of a request body within the byte, read
 /// count and time limits. Returns whether the body ended within them.
-async fn drain_within_limits<R: futures_util::io::AsyncRead + Unpin>(drain: &mut R) -> bool {
-    let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
+async fn drain_within_limits<R: futures_util::io::AsyncRead + Unpin>(
+    drain: &mut R,
+    timeout: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut buffer = [0u8; 8192];
     let mut total: u64 = 0;
     let mut read = 0;
@@ -357,6 +360,8 @@ async fn drain_within_limits<R: futures_util::io::AsyncRead + Unpin>(drain: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
 
     fn http_request() -> ConnectRequest {
         ConnectRequest {
@@ -430,8 +435,8 @@ mod tests {
         });
         let mut connector = connector.compat();
         let reached_end = tokio::time::timeout(
-            DRAIN_TIMEOUT + Duration::from_secs(3),
-            drain_within_limits(&mut connector),
+            TEST_DRAIN_TIMEOUT * 10,
+            drain_within_limits(&mut connector, TEST_DRAIN_TIMEOUT),
         )
         .await
         .expect("a slowly sent body kept the drain running");

@@ -11,7 +11,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -204,7 +204,11 @@ impl Drop for StreamHalves {
         // cut short (an aborted or panicked task) off as complete; reset it
         // unless it was finished on purpose.
         if !*self.finished.get_mut()
-            && let Some(send) = self.send.get_mut().unwrap().as_mut()
+            && let Some(send) = self
+                .send
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
         {
             let _ = send.reset(VarInt::from_u32(0));
         }

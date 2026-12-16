@@ -164,9 +164,12 @@ pub async fn create_quick_tunnel(options: &QuickTunnelOptions) -> Result<QuickTu
 /// Checks the HTTP status of a quick tunnel API response, then decodes it.
 fn parse_api_response(status: u16, body: &[u8]) -> Result<QuickTunnel> {
     if status >= 300 {
+        // Enough bytes for the longest kept excerpt plus one more character,
+        // so a large body is not decoded in full.
+        let excerpt = &body[..body.len().min(MAXIMUM_ERROR_TEXT_CHARS * 4 + 4)];
         return Err(Error::Tunnel(crate::tunnel::Error::QuickTunnelStatus {
             status,
-            message: error_text(&String::from_utf8_lossy(body)),
+            message: error_text(&String::from_utf8_lossy(excerpt)),
         }));
     }
     parse_response(body)

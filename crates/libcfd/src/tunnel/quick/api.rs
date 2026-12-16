@@ -62,7 +62,7 @@ pub(crate) async fn post_empty(
     }
     request.push_str("\r\n");
 
-    let buffer = tokio::time::timeout(timeout, async {
+    let response = tokio::time::timeout(timeout, async {
         let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
             .await
             .map_err(Error::quick_tunnel_request)?
@@ -98,7 +98,14 @@ pub(crate) async fn post_empty(
         ))
     })??;
 
-    parse_http_response(&buffer)
+    parse_http_response(&response.bytes, response.unclean_close)
+}
+
+/// The raw bytes of a response and whether the connection ended without a
+/// TLS `close_notify`.
+struct RawResponse {
+    bytes: Vec<u8>,
+    unclean_close: bool,
 }
 
 /// Connects to the first address that accepts, in resolver order, as Go's
@@ -124,25 +131,32 @@ async fn connect_any(
 /// Reads the response until the server closes the connection.
 ///
 /// Many servers close without a TLS `close_notify`, which rustls reports as
-/// `UnexpectedEof`. That ends the response like a clean close; the parser
-/// still rejects a body shorter than its framing says.
-async fn read_response<S>(stream: S) -> Result<Vec<u8>>
+/// `UnexpectedEof`. That ends the response, but the parser accepts it only
+/// when explicit framing shows the response is complete.
+async fn read_response<S>(stream: S) -> Result<RawResponse>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
-    let mut buffer = Vec::new();
+    let mut bytes = Vec::new();
     let mut limited = stream.take((MAXIMUM_RESPONSE_BYTES + 1) as u64);
-    match limited.read_to_end(&mut buffer).await {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+    let unclean_close = match limited.read_to_end(&mut bytes).await {
+        Ok(_) => false,
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => true,
         Err(error) => return Err(Error::quick_tunnel_request(error)),
-    }
-    if buffer.len() > MAXIMUM_RESPONSE_BYTES {
+    };
+    if bytes.len() > MAXIMUM_RESPONSE_BYTES {
         return Err(Error::quick_tunnel_response(
             "response exceeded 1 MiB limit",
         ));
     }
-    Ok(buffer)
+    Ok(RawResponse {
+        bytes,
+        unclean_close,
+    })
+}
+
+fn unexpected_eof() -> Error {
+    Error::quick_tunnel_request(io::Error::from(io::ErrorKind::UnexpectedEof))
 }
 
 fn root_store() -> rustls::RootCertStore {
@@ -154,11 +168,20 @@ fn root_store() -> rustls::RootCertStore {
 }
 
 /// Parses a minimal HTTP/1.1 response into its status code and decoded body.
-fn parse_http_response(bytes: &[u8]) -> Result<(u16, Vec<u8>)> {
+///
+/// After an unclean close only a response whose explicit framing is complete
+/// is accepted; anything else may have been cut short.
+fn parse_http_response(bytes: &[u8], unclean_close: bool) -> Result<(u16, Vec<u8>)> {
     let header_end = bytes
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| Error::quick_tunnel_response("missing response headers"))?;
+        .ok_or_else(|| {
+            if unclean_close {
+                unexpected_eof()
+            } else {
+                Error::quick_tunnel_response("missing response headers")
+            }
+        })?;
     let head = std::str::from_utf8(&bytes[..header_end])
         .map_err(|_| Error::quick_tunnel_response("response headers not utf-8"))?;
     let mut lines = head.split("\r\n");
@@ -196,12 +219,23 @@ fn parse_http_response(bytes: &[u8]) -> Result<(u16, Vec<u8>)> {
 
     let raw_body = &bytes[header_end + 4..];
     let body = if chunked {
-        decode_chunked(raw_body)?
+        decode_chunked(raw_body).map_err(|error| {
+            if unclean_close {
+                unexpected_eof()
+            } else {
+                error
+            }
+        })?
     } else if let Some(length) = content_length {
         if raw_body.len() < length {
+            if unclean_close {
+                return Err(unexpected_eof());
+            }
             return Err(Error::quick_tunnel_response("truncated response body"));
         }
         raw_body[..length].to_vec()
+    } else if unclean_close {
+        return Err(unexpected_eof());
     } else {
         raw_body.to_vec()
     };
@@ -316,8 +350,8 @@ mod tests {
         let bytes = read_response(UncleanClose(std::io::Cursor::new(response.clone())))
             .await
             .expect("the whole response arrived");
-        assert_eq!(bytes, response);
-        let (status, body) = parse_http_response(&bytes).unwrap();
+        assert_eq!(bytes.bytes, response);
+        let (status, body) = parse_http_response(&bytes.bytes, bytes.unclean_close).unwrap();
         assert_eq!(status, 200);
         assert_eq!(body, b"hello");
     }
@@ -328,7 +362,31 @@ mod tests {
         let bytes = read_response(UncleanClose(std::io::Cursor::new(response)))
             .await
             .unwrap();
-        assert!(parse_http_response(&bytes).is_err());
+        assert!(parse_http_response(&bytes.bytes, bytes.unclean_close).is_err());
+    }
+
+    async fn assert_unclean_close_is_unexpected_eof(response: &[u8]) {
+        let bytes = read_response(UncleanClose(std::io::Cursor::new(response.to_vec())))
+            .await
+            .unwrap();
+        match parse_http_response(&bytes.bytes, bytes.unclean_close) {
+            Err(Error::Tunnel(TunnelError::QuickTunnelRequest(error))) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+            }
+            other => panic!("expected an unexpected end of file, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn eof_delimited_body_ended_by_an_unclean_close_is_rejected() {
+        assert_unclean_close_is_unexpected_eof(b"HTTP/1.1 500 Internal Server Error\r\n\r\nbo")
+            .await;
+    }
+
+    #[tokio::test]
+    async fn headers_cut_short_by_an_unclean_close_are_rejected() {
+        assert_unclean_close_is_unexpected_eof(b"").await;
+        assert_unclean_close_is_unexpected_eof(b"HTTP/1.1 200 OK\r\nContent-Le").await;
     }
 
     #[tokio::test]
@@ -350,7 +408,7 @@ mod tests {
     fn http_response_parses_content_length_body() {
         let bytes =
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\nhello";
-        let (status, body) = parse_http_response(bytes).unwrap();
+        let (status, body) = parse_http_response(bytes, false).unwrap();
         assert_eq!(status, 200);
         assert_eq!(body, b"hello");
     }
@@ -358,7 +416,7 @@ mod tests {
     #[test]
     fn http_response_parses_eof_delimited_body() {
         let bytes = b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\nboom";
-        let (status, body) = parse_http_response(bytes).unwrap();
+        let (status, body) = parse_http_response(bytes, false).unwrap();
         assert_eq!(status, 500);
         assert_eq!(body, b"boom");
     }
@@ -366,29 +424,35 @@ mod tests {
     #[test]
     fn http_response_decodes_chunked_body_and_rejects_malformed_chunks() {
         let bytes = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n";
-        let (status, body) = parse_http_response(bytes).unwrap();
+        let (status, body) = parse_http_response(bytes, false).unwrap();
         assert_eq!(status, 200);
         assert_eq!(body, b"hello world");
 
         assert!(
-            parse_http_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel")
-                .is_err()
-        );
-        assert!(
             parse_http_response(
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n"
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel",
+                false
             )
             .is_err()
         );
         assert!(
             parse_http_response(
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n"
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n",
+                false
             )
             .is_err()
         );
         assert!(
             parse_http_response(
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n"
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            parse_http_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n",
+                false
             )
             .is_err()
         );
@@ -397,23 +461,23 @@ mod tests {
     #[test]
     fn http_response_rejects_truncated_content_length_body() {
         let bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort";
-        assert!(parse_http_response(bytes).is_err());
+        assert!(parse_http_response(bytes, false).is_err());
     }
 
     #[test]
     fn http_response_rejects_missing_header_terminator() {
-        assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nX: y").is_err());
-        assert!(parse_http_response(b"").is_err());
+        assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nX: y", false).is_err());
+        assert!(parse_http_response(b"", false).is_err());
     }
 
     #[test]
     fn http_response_rejects_malformed_status_line() {
-        assert!(parse_http_response(b"garbage\r\n\r\n").is_err());
-        assert!(parse_http_response(b"HTTP/1.1 OK\r\n\r\n").is_err());
+        assert!(parse_http_response(b"garbage\r\n\r\n", false).is_err());
+        assert!(parse_http_response(b"HTTP/1.1 OK\r\n\r\n", false).is_err());
     }
 
     #[test]
     fn http_response_rejects_non_utf8_headers() {
-        assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nX: \xff\xfe\r\n\r\n").is_err());
+        assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nX: \xff\xfe\r\n\r\n", false).is_err());
     }
 }

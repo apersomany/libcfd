@@ -53,7 +53,7 @@ async fn handle_h2_http(
     shared.origin.http.handle(request, responder);
     match wait_outcome(receiver).await {
         Ok(response) => write_h2_response(respond, response).await?,
-        Err(message) => write_h2_error(respond, &message).await?,
+        Err(message) => write_h2_error(respond, &message)?,
     }
     drain_unread_body(unread_body).await;
     Ok(())
@@ -65,7 +65,7 @@ async fn handle_h2_websocket(
     shared: Arc<H2Shared>,
 ) -> Result<()> {
     let Some(websocket) = &shared.origin.websocket else {
-        return write_h2_error(respond, "no websocket origin handler").await;
+        return write_h2_error(respond, "no websocket origin handler");
     };
     let (parts, body) = request.into_parts();
     let mut headers = parts.headers;
@@ -76,7 +76,7 @@ async fn handle_h2_websocket(
     websocket.connect(request, responder);
     let connection = match wait_outcome(receiver).await {
         Ok(connection) => connection,
-        Err(message) => return write_h2_error(respond, &message).await,
+        Err(message) => return write_h2_error(respond, &message),
     };
     let send = write_h2_headers(&mut respond, &connection.response)?;
     pump(
@@ -94,7 +94,7 @@ async fn handle_h2_tcp(
     shared: Arc<H2Shared>,
 ) -> Result<()> {
     let Some(tcp) = &shared.origin.tcp else {
-        return write_h2_error(respond, "no tcp origin handler").await;
+        return write_h2_error(respond, "no tcp origin handler");
     };
     let (parts, body) = request.into_parts();
     let host = request_host(&parts);
@@ -103,7 +103,7 @@ async fn handle_h2_tcp(
     tcp.connect(request, responder);
     let origin_stream = match wait_outcome(receiver).await {
         Ok(origin_stream) => origin_stream,
-        Err(message) => return write_h2_error(respond, &message).await,
+        Err(message) => return write_h2_error(respond, &message),
     };
     let mut acknowledgement_headers = http::HeaderMap::new();
     if let Some(key) = parts.headers.get("sec-websocket-key")
@@ -238,7 +238,7 @@ fn write_h2_headers(
 /// Answers a failed request as cloudflared does: a bodyless 502 marked as
 /// coming from cloudflared, so the edge shows its own error page. The
 /// message stays in the log; it may describe internal addresses.
-async fn write_h2_error(mut respond: SendResponse<Bytes>, message: &str) -> Result<()> {
+fn write_h2_error(mut respond: SendResponse<Bytes>, message: &str) -> Result<()> {
     tracing::debug!("origin request failed: {message}");
     let mut http_response = http::Response::builder()
         .status(http::StatusCode::BAD_GATEWAY)
@@ -277,8 +277,11 @@ fn insert_host_header(headers: &mut http::HeaderMap, uri: &http::Uri) {
 /// The TCP destination, like Go's `Request.Host`: the `Host` header or the
 /// whole `:authority`, port included.
 fn request_host(parts: &http::request::Parts) -> String {
-    if let Some(host) = parts.headers.get(http::header::HOST) {
-        return host.to_str().unwrap_or("").to_string();
+    if let Some(host) = parts.headers.get(http::header::HOST)
+        && let Ok(host) = host.to_str()
+        && !host.is_empty()
+    {
+        return host.to_string();
     }
     parts
         .uri

@@ -265,24 +265,33 @@ async fn query_srv(
     socket.send(&query).await?;
 
     let mut buffer = vec![0u8; 4096];
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let bytes_received = tokio::time::timeout_at(deadline, socket.recv(&mut buffer))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns timeout"))??;
-        if bytes_received == 0 {
-            return Ok(Vec::new());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for _ in 0..=MAXIMUM_IGNORED_DNS_REPLIES {
+            let bytes_received = socket.recv(&mut buffer).await?;
+            if bytes_received == 0 {
+                return Ok(Vec::new());
+            }
+            let response = &buffer[..bytes_received];
+            // A reply with another ID answers some other query, such as a late
+            // reply to an earlier one, so keep waiting for this query's reply.
+            if response.len() >= 2 && u16::from_be_bytes([response[0], response[1]]) != identifier {
+                tracing::debug!(%resolver, "ignoring dns reply with another id");
+                continue;
+            }
+            return parse_srv_response(response, identifier);
         }
-        let response = &buffer[..bytes_received];
-        // A reply with another ID answers some other query, such as a late
-        // reply to an earlier one, so keep waiting for this query's reply.
-        if response.len() >= 2 && u16::from_be_bytes([response[0], response[1]]) != identifier {
-            tracing::debug!(%resolver, "ignoring dns reply with another id");
-            continue;
-        }
-        return parse_srv_response(response, identifier);
-    }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many dns replies with another id",
+        ))
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns timeout"))?
 }
+
+/// Replies with another ID tolerated before a query fails, so a flood cannot
+/// keep the lookup spinning until its timeout.
+const MAXIMUM_IGNORED_DNS_REPLIES: usize = 64;
 
 fn parse_srv_response(bytes: &[u8], identifier: u16) -> io::Result<Vec<(String, u16)>> {
     if bytes.len() < 12 {

@@ -13,7 +13,7 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
 use futures_util::io::{AsyncRead, AsyncWrite};
@@ -40,7 +40,7 @@ struct Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.read_wakers.remove(&self.stream_identifier);
         guard.write_wakers.remove(&self.stream_identifier);
         // The control stream (id 0) is never handed to the serve loop.

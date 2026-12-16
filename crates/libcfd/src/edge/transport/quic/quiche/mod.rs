@@ -5,7 +5,7 @@ mod tls;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Waker;
 use std::time::Duration;
 
@@ -46,11 +46,13 @@ pub(crate) struct QuicConnection {
 
 impl Drop for QuicConnection {
     fn drop(&mut self) {
-        self.close();
-        // The driver is aborted with the connection, so send the
-        // CONNECTION_CLOSE here; otherwise the edge keeps routing to this
-        // connection until its idle timeout.
-        let mut guard = self.inner.lock().unwrap();
+        // The driver dies with the connection, so send the CONNECTION_CLOSE
+        // here; otherwise the edge keeps routing to this connection until its
+        // idle timeout. Closing and flushing under one lock keeps the driver
+        // from draining the packet and then being aborted before sending it.
+        self.driver.abort();
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.close_locked(&mut guard);
         let mut packet = [0u8; MAXIMUM_DATAGRAM_SIZE as usize];
         while let Ok((written, send_information)) = guard.connection.send(&mut packet) {
             let _ = self
@@ -217,7 +219,11 @@ impl QuicConnection {
 
     /// Gracefully closes the connection.
     pub(crate) fn close(&self) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.close_locked(&mut guard);
+    }
+
+    fn close_locked(&self, guard: &mut Inner) {
         let _ = guard.connection.close(true, 0x00, b"");
         guard.closed = true;
         for waker in guard.read_wakers.values() {

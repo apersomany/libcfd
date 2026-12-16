@@ -130,11 +130,15 @@ impl Drop for ReceiveStreamReader {
 /// Drains unread bytes from an HTTP/2 request body within bounded byte,
 /// per-read and total time limits, releasing flow-control capacity as chunks
 /// arrive.
-pub(crate) async fn drain_receive_stream(receive: &mut RecvStream) {
-    let deadline = tokio::time::Instant::now() + MAXIMUM_DRAIN_TIME;
+pub(crate) async fn drain_receive_stream(receive: &mut RecvStream, maximum_time: Duration) {
+    let deadline = tokio::time::Instant::now() + maximum_time;
     let mut drained = 0;
     while drained < MAXIMUM_DRAIN_BYTES {
-        let read_deadline = deadline.min(tokio::time::Instant::now() + DRAIN_READ_TIMEOUT);
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let read_deadline = deadline.min(now + DRAIN_READ_TIMEOUT);
         let step = tokio::time::timeout_at(
             read_deadline,
             std::future::poll_fn(|context| Pin::new(&mut *receive).poll_data(context)),
@@ -157,7 +161,7 @@ pub(crate) async fn drain_unread_body(unread_body: oneshot::Receiver<RecvStream>
     let Ok(Ok(mut receive)) = tokio::time::timeout(DRAIN_READ_TIMEOUT, unread_body).await else {
         return;
     };
-    drain_receive_stream(&mut receive).await;
+    drain_receive_stream(&mut receive, MAXIMUM_DRAIN_TIME).await;
 }
 
 /// Writes to the response body of an HTTP/2 stream with backpressure.
@@ -288,6 +292,8 @@ impl AsyncWrite for H2Bidirectional {
 mod tests {
     use super::*;
 
+    const TEST_DRAIN_TIME: Duration = Duration::from_millis(300);
+
     #[tokio::test]
     async fn draining_a_slowly_sent_body_stops_after_a_bounded_time() {
         let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
@@ -298,7 +304,7 @@ mod tests {
             };
             let mut body = request.into_body();
             tokio::spawn(async move { while server.accept().await.is_some() {} });
-            drain_receive_stream(&mut body).await;
+            drain_receive_stream(&mut body, TEST_DRAIN_TIME).await;
         });
 
         let (mut client, client_connection) = h2::client::handshake(client_stream).await.unwrap();
@@ -324,7 +330,7 @@ mod tests {
             }
         });
 
-        tokio::time::timeout(MAXIMUM_DRAIN_TIME + Duration::from_secs(3), server_task)
+        tokio::time::timeout(TEST_DRAIN_TIME * 10, server_task)
             .await
             .expect("a slowly sent body kept the drain running")
             .unwrap();
@@ -356,7 +362,7 @@ mod tests {
                 .unwrap();
 
             let mut drain_task = tokio::spawn(async move {
-                drain_receive_stream(&mut returned).await;
+                drain_receive_stream(&mut returned, MAXIMUM_DRAIN_TIME).await;
                 assert!(returned.is_end_stream());
             });
             tokio::select! {
