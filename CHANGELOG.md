@@ -44,6 +44,7 @@
 - HTTP/2 sends a `Body::from_bytes` response body as it is, in pieces as large as the edge's flow-control window allows, instead of copying it through an 8 KiB buffer into a new allocation per piece. Response headers are serialized without an allocation per header.
 - QUIC writes the response preamble (signature, version and connect response) in one write instead of three, sends a `Body::from_bytes` body in one write, and copies other response bodies in 32 KiB pieces instead of 8 KiB.
 - Streaming response bodies and WebSocket and TCP streams are copied through a buffer that starts at 8 KiB and doubles up to 64 KiB while reads fill it, so bulk transfers move data in larger pieces while idle streams keep 8 KiB.
+- quiche: the connection driver takes up to 16 packets from quiche per lock, hands received datagrams to quiche 16 at a time, no longer asks the operating system for the socket address on every wake, and wakes the stream-accepting task only when a new stream arrives instead of after every packet.
 
 ## 0.4.1
 
