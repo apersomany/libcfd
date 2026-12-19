@@ -16,8 +16,9 @@ use crate::error::{Error, Result};
 use crate::socket::{self, ConfigureSocket, SocketPurpose};
 
 use super::{
-    CONNECTION_RECEIVE_WINDOW, EDGE_ALPN, EDGE_SNI, KEEPALIVE_INTERVAL, MAXIMUM_DATAGRAM_SIZE,
-    MAXIMUM_IDLE_TIMEOUT, MAXIMUM_INCOMING_STREAMS, STREAM_RECEIVE_WINDOW,
+    CONNECTION_RECEIVE_WINDOW, EDGE_ALPN, EDGE_SNI, KEEPALIVE_INTERVAL,
+    MAXIMUM_CONNECTION_RECEIVE_WINDOW, MAXIMUM_DATAGRAM_SIZE, MAXIMUM_IDLE_TIMEOUT,
+    MAXIMUM_INCOMING_STREAMS, MAXIMUM_STREAM_RECEIVE_WINDOW, STREAM_RECEIVE_WINDOW,
 };
 
 pub(crate) use stream::QuicStream;
@@ -90,6 +91,9 @@ impl QuicConnection {
         configuration.set_initial_max_stream_data_bidi_local(STREAM_RECEIVE_WINDOW);
         configuration.set_initial_max_stream_data_bidi_remote(STREAM_RECEIVE_WINDOW);
         configuration.set_initial_max_stream_data_uni(STREAM_RECEIVE_WINDOW);
+        // quiche grows the windows as they fill; cap them where cloudflared does.
+        configuration.set_max_stream_window(MAXIMUM_STREAM_RECEIVE_WINDOW);
+        configuration.set_max_connection_window(MAXIMUM_CONNECTION_RECEIVE_WINDOW);
         configuration.set_initial_max_streams_bidi(MAXIMUM_INCOMING_STREAMS);
         configuration.set_initial_max_streams_uni(MAXIMUM_INCOMING_STREAMS);
         configuration.set_disable_active_migration(true);

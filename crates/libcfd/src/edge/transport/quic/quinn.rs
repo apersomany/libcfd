@@ -25,8 +25,9 @@ use crate::error::{Error, Result};
 use crate::socket::{self, ConfigureSocket, SocketPurpose};
 
 use super::{
-    CONNECTION_RECEIVE_WINDOW, EDGE_ALPN, EDGE_SNI, KEEPALIVE_INTERVAL, MAXIMUM_DATAGRAM_SIZE,
-    MAXIMUM_IDLE_TIMEOUT, MAXIMUM_INCOMING_STREAMS, STREAM_RECEIVE_WINDOW,
+    EDGE_ALPN, EDGE_SNI, KEEPALIVE_INTERVAL, MAXIMUM_CONNECTION_RECEIVE_WINDOW,
+    MAXIMUM_DATAGRAM_SIZE, MAXIMUM_IDLE_TIMEOUT, MAXIMUM_INCOMING_STREAMS,
+    MAXIMUM_STREAM_RECEIVE_WINDOW,
 };
 
 /// A QUIC connection to the edge.
@@ -160,10 +161,13 @@ fn transport_configuration() -> TransportConfig {
     ));
     configuration.keep_alive_interval(Some(KEEPALIVE_INTERVAL));
     configuration.initial_mtu(MAXIMUM_DATAGRAM_SIZE);
-    configuration
-        .receive_window(VarInt::from_u64(CONNECTION_RECEIVE_WINDOW).expect("receive window fits"));
+    // quinn's windows do not grow with use, so start at the sizes quic-go
+    // grows to; otherwise an upload is held to 512 KiB per round trip.
+    configuration.receive_window(
+        VarInt::from_u64(MAXIMUM_CONNECTION_RECEIVE_WINDOW).expect("receive window fits"),
+    );
     configuration.stream_receive_window(
-        VarInt::from_u64(STREAM_RECEIVE_WINDOW).expect("stream window fits"),
+        VarInt::from_u64(MAXIMUM_STREAM_RECEIVE_WINDOW).expect("stream window fits"),
     );
     configuration.max_concurrent_bidi_streams(
         VarInt::from_u64(MAXIMUM_INCOMING_STREAMS).expect("stream count fits"),

@@ -47,6 +47,7 @@
 - quiche: the connection driver takes up to 16 packets from quiche per lock, hands received datagrams to quiche 16 at a time, no longer asks the operating system for the socket address on every wake, and wakes the stream-accepting task only when a new stream arrives instead of after every packet.
 - QUIC edge sockets ask for 7 MiB receive and send buffers, as quic-go (and so cloudflared) does. With the usual 208 KiB default, a burst of packets could overflow the socket before libcfd read it, and the losses slowed transfers. The system may grant less (on Linux, `net.core.rmem_max` and `wmem_max`); `configure_socket` can set other sizes.
 - libcfd-rpc sizes the buffer for a QUIC connect request or response to the message, instead of starting every message with an 8 KiB buffer. The encoded bytes are unchanged.
+- QUIC receive windows grow to cloudflared's limits, 6 MiB per stream and 30 MiB per connection. quinn does not grow its windows, so it now advertises those sizes from the start; it used to advertise 512 KiB and 2 MiB, which held each upload to 512 KiB per round trip to the edge (about 20 MiB/s at a 20 ms round trip). quiche keeps starting at 512 KiB and now grows to the same limits instead of its own 16 MiB and 24 MiB.
 
 ## 0.4.1
 
