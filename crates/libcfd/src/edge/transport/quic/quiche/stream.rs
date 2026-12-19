@@ -68,7 +68,7 @@ impl Drop for Shared {
             }
         }
         drop(guard);
-        self.notify.notify_waiters();
+        self.notify.notify_one();
     }
 }
 
@@ -104,7 +104,7 @@ impl QuicStream {
                 .stream_send(self.shared.stream_identifier, &[], true);
         }
         drop(guard);
-        self.shared.notify.notify_waiters();
+        self.shared.notify.notify_one();
     }
 
     /// Resets the write side (the edge sees a stream reset instead of EOF).
@@ -125,7 +125,7 @@ impl QuicStream {
         if let Some(waker) = waker {
             waker.wake();
         }
-        self.shared.notify.notify_waiters();
+        self.shared.notify.notify_one();
     }
 
     /// Stops reading, releasing the flow-control window for abandoned data.
@@ -139,7 +139,7 @@ impl QuicStream {
             );
         }
         drop(guard);
-        self.shared.notify.notify_waiters();
+        self.shared.notify.notify_one();
     }
 }
 
@@ -177,7 +177,7 @@ impl AsyncRead for QuicStream {
             Ok((0, true)) => {
                 this.shared.read_eof.store(true, Ordering::Relaxed);
                 drop(guard);
-                this.shared.notify.notify_waiters();
+                this.shared.notify.notify_one();
                 return Poll::Ready(Ok(0));
             }
             Ok((bytes_read, finished)) => {
@@ -185,7 +185,7 @@ impl AsyncRead for QuicStream {
                     this.shared.read_eof.store(true, Ordering::Relaxed);
                 }
                 drop(guard);
-                this.shared.notify.notify_waiters();
+                this.shared.notify.notify_one();
                 return Poll::Ready(Ok(bytes_read));
             }
             Err(quiche::Error::Done) | Err(quiche::Error::InvalidStreamState(_)) => {}
@@ -217,7 +217,7 @@ impl AsyncWrite for QuicStream {
             {
                 Ok(bytes_written) => {
                     drop(guard);
-                    this.shared.notify.notify_waiters();
+                    this.shared.notify.notify_one();
                     return Poll::Ready(Ok(bytes_written));
                 }
                 Err(quiche::Error::Done) => {}

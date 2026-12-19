@@ -234,7 +234,7 @@ impl QuicConnection {
         }
         guard.read_wakers.clear();
         guard.write_wakers.clear();
-        self.notify.notify_waiters();
+        self.notify.notify_one();
         let current = *self.sequence_tx.borrow();
         let _ = self.sequence_tx.send(current.wrapping_add(1));
     }

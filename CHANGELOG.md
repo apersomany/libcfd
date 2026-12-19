@@ -36,6 +36,7 @@
 - QUIC requests whose method is not a valid HTTP method are rejected, as cloudflared rejects them. They used to be handed to the HTTP handler as `GET` requests.
 - An HTTP/2 request whose `Cf-Cloudflared-Proxy-Src` header is empty is handled as an HTTP request, as in cloudflared. It used to be handed to the TCP handler.
 - quiche: the end of a response always reaches the edge. With quiche 0.29, a response whose last data the edge acknowledged before libcfd sent the end of the stream lost that end: quiche took the stream as complete and dropped the queued FIN, so the edge waited on the response until its own timeout. Four or more concurrent requests on one connection hit this within a few hundred requests. libcfd now requires quiche 0.30, which fixed it (cloudflare/quiche#2525).
+- quiche: the connection driver no longer misses wake-ups. A stream read, write or finish that happened while the driver was busy used to wait for the driver's next 50 ms poll before its packets left, adding up to 50 ms to responses and slowing transfers.
 
 ## 0.4.1
 
