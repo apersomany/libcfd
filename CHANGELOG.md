@@ -45,6 +45,7 @@
 - QUIC writes the response preamble (signature, version and connect response) in one write instead of three, sends a `Body::from_bytes` body in one write, and copies other response bodies in 32 KiB pieces instead of 8 KiB.
 - Streaming response bodies and WebSocket and TCP streams are copied through a buffer that starts at 8 KiB and doubles up to 64 KiB while reads fill it, so bulk transfers move data in larger pieces while idle streams keep 8 KiB.
 - quiche: the connection driver takes up to 16 packets from quiche per lock, hands received datagrams to quiche 16 at a time, no longer asks the operating system for the socket address on every wake, and wakes the stream-accepting task only when a new stream arrives instead of after every packet.
+- QUIC edge sockets ask for 7 MiB receive and send buffers, as quic-go (and so cloudflared) does. With the usual 208 KiB default, a burst of packets could overflow the socket before libcfd read it, and the losses slowed transfers. The system may grant less (on Linux, `net.core.rmem_max` and `wmem_max`); `configure_socket` can set other sizes.
 
 ## 0.4.1
 
