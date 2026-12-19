@@ -9,7 +9,8 @@ use h2::server::SendResponse;
 
 use crate::error::{Error, Result};
 use crate::origin::{
-    Body, HttpResponder, Request, Response, TcpResponder, WebSocketResponder, pump, wait_outcome,
+    Body, CopyBuffer, HttpResponder, Request, Response, TcpResponder, WebSocketResponder, pump,
+    wait_outcome,
 };
 
 use libcfd_rpc::CloudflaredHandler;
@@ -206,10 +207,10 @@ async fn write_h2_response(mut respond: SendResponse<Bytes>, response: Response)
     }
     // Watch for a reset while the origin body is idle: otherwise a client
     // that went away leaves this task waiting on the origin indefinitely.
-    let mut buffer = vec![0u8; 8192];
+    let mut buffer = CopyBuffer::new();
     loop {
         let bytes_read = tokio::select! {
-            read = body.read(&mut buffer) => read?,
+            read = body.read(buffer.as_mut()) => read?,
             reset = std::future::poll_fn(|context| writer.poll_reset(context)) => {
                 let reason = reset.map_err(|error| Error::h2(error.to_string()))?;
                 return Err(Error::h2(format!("edge reset the stream: {reason}")));
@@ -218,7 +219,7 @@ async fn write_h2_response(mut respond: SendResponse<Bytes>, response: Response)
         if bytes_read == 0 {
             break;
         }
-        writer.write_all(&buffer[..bytes_read]).await?;
+        writer.write_all(buffer.filled(bytes_read)).await?;
     }
     writer.close().await?;
     Ok(())

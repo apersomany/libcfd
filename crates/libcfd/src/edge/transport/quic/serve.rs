@@ -16,8 +16,8 @@ use crate::edge::control::RPC_TIMEOUT;
 use crate::edge::transport::quic::{QuicConnection, QuicStream};
 use crate::error::{Error, Result};
 use crate::origin::{
-    Body, HttpResponder, Origin, Request, Response, TcpResponder, WebSocketResponder, pump,
-    wait_outcome,
+    Body, CopyBuffer, HttpResponder, Origin, Request, Response, TcpResponder, WebSocketResponder,
+    pump, wait_outcome,
 };
 
 const HEADER_KEY_PREFIX: &str = "HttpHeader:";
@@ -274,22 +274,19 @@ async fn write_response_preamble(
     Ok(())
 }
 
-/// Bytes read from a streaming response body per write to the QUIC stream.
-const BODY_CHUNK_SIZE: usize = 32 * 1024;
-
 /// Copies a response body to the stream: a [`Body::from_bytes`] body in one
-/// write, any other body in chunks of [`BODY_CHUNK_SIZE`].
+/// write, any other body through a [`CopyBuffer`].
 async fn write_body(body: &mut Body, stream: &mut QuicStream) -> std::io::Result<()> {
     if let Some(bytes) = body.take_bytes() {
         return stream.write_all(&bytes).await;
     }
-    let mut buffer = vec![0u8; BODY_CHUNK_SIZE];
+    let mut buffer = CopyBuffer::new();
     loop {
-        let length = body.read(&mut buffer).await?;
+        let length = body.read(buffer.as_mut()).await?;
         if length == 0 {
             return Ok(());
         }
-        stream.write_all(&buffer[..length]).await?;
+        stream.write_all(buffer.filled(length)).await?;
     }
 }
 
