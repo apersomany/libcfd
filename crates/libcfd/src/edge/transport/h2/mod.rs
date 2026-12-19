@@ -7,6 +7,8 @@
 //! registration RPC in its body.
 
 pub(crate) mod headers;
+#[cfg(all(test, libcfd_perf, feature = "quick-tunnel"))]
+mod perf;
 mod register;
 pub(crate) mod stream;
 mod streams;
@@ -78,9 +80,7 @@ impl H2EdgeConnection {
             .await
             .map_err(|error| Error::h2(format!("tls handshake failed: {error}")))?;
 
-        let mut builder = h2::server::Builder::new();
-        builder.max_concurrent_streams(u32::MAX);
-        let connection = builder
+        let connection = server_builder()
             .handshake(tls)
             .await
             .map_err(|error| Error::h2(format!("http2 handshake failed: {error}")))?;
@@ -102,6 +102,13 @@ impl H2EdgeConnection {
     pub(crate) async fn serve(self, shared: Arc<H2Shared>) -> Result<()> {
         serve_connection(self.connection, shared).await
     }
+}
+
+/// libcfd's HTTP/2 server settings for edge connections.
+fn server_builder() -> h2::server::Builder {
+    let mut builder = h2::server::Builder::new();
+    builder.max_concurrent_streams(u32::MAX);
+    builder
 }
 
 /// Serves an HTTP/2 edge connection; see [`H2EdgeConnection::serve`].

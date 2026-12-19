@@ -12,6 +12,9 @@
 
 pub(crate) mod serve;
 
+#[cfg(all(test, libcfd_perf, feature = "quic-edge-quinn"))]
+mod perf;
+
 #[cfg(feature = "quic-edge-quiche")]
 mod quiche;
 #[cfg(quic_quinn)]

@@ -80,6 +80,8 @@
 pub mod edge;
 mod error;
 pub mod origin;
+#[cfg(all(test, libcfd_perf))]
+mod perf_support;
 #[cfg(all(feature = "quick-tunnel", quic_any))]
 mod run;
 #[cfg(any(edge_connection, feature = "quick-tunnel"))]
