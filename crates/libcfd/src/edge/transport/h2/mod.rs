@@ -104,10 +104,19 @@ impl H2EdgeConnection {
     }
 }
 
+/// The receive windows libcfd advertises on HTTP/2 edge connections, per
+/// stream and for the whole connection. cloudflared's Go `http2.Server`
+/// advertises 1 MiB for both; h2's default of 64 KiB limits each upload to
+/// 64 KiB per round trip to the edge.
+const RECEIVE_WINDOW: u32 = 1024 * 1024;
+
 /// libcfd's HTTP/2 server settings for edge connections.
 fn server_builder() -> h2::server::Builder {
     let mut builder = h2::server::Builder::new();
-    builder.max_concurrent_streams(u32::MAX);
+    builder
+        .max_concurrent_streams(u32::MAX)
+        .initial_window_size(RECEIVE_WINDOW)
+        .initial_connection_window_size(RECEIVE_WINDOW);
     builder
 }
 
