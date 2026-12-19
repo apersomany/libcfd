@@ -398,3 +398,60 @@ async fn quiche_finished_stream_keeps_its_fin_when_dropped() {
     assert!(finished);
     assert_eq!(received, b"whole response");
 }
+
+/// Moves every packet `from` has queued to `to`.
+fn deliver(from: &mut quiche::Connection, to: &mut quiche::Connection, from_address: SocketAddr) {
+    let mut packet = [0u8; 65535];
+    while let Ok((length, send_information)) = from.send(&mut packet) {
+        let _ = to.recv(
+            &mut packet[..length],
+            quiche::RecvInfo {
+                from: from_address,
+                to: send_information.to,
+            },
+        );
+    }
+}
+
+/// libcfd queues the FIN when the origin body ends, a step after the last
+/// data. If the edge's acknowledgement of that data is processed before the
+/// FIN is sent, quiche before 0.30 took the stream as complete and collected
+/// it with the FIN unsent, so the edge never saw the response end.
+#[test]
+fn fin_queued_after_all_data_was_acknowledged_reaches_the_peer() {
+    let local: SocketAddr = "127.0.0.1:4001".parse().unwrap();
+    let peer: SocketAddr = "127.0.0.1:4002".parse().unwrap();
+    let (mut client, mut server) = handshake_in_memory(local, peer);
+    // The edge opens a request stream and ends its request body.
+    let stream = 1;
+    server.stream_send(stream, b"request", true).unwrap();
+    deliver(&mut server, &mut client, peer);
+    let mut buffer = [0u8; 64];
+    let (_, request_finished) = client.stream_recv(stream, &mut buffer).unwrap();
+    assert!(request_finished);
+    // libcfd sends the response body; the edge reads and acknowledges it.
+    let acknowledged_before = client.stats().acked_bytes;
+    client.stream_send(stream, b"response", false).unwrap();
+    deliver(&mut client, &mut server, local);
+    let (length, finished) = server.stream_recv(stream, &mut buffer).unwrap();
+    assert_eq!((&buffer[..length], finished), (&b"response"[..], false));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    // The origin body ends before the acknowledgement arrives.
+    client.stream_send(stream, b"", true).unwrap();
+    while client.stats().acked_bytes == acknowledged_before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the edge never acknowledged"
+        );
+        // The edge delays its acknowledgement up to its max_ack_delay.
+        std::thread::sleep(Duration::from_millis(5));
+        server.on_timeout();
+        deliver(&mut server, &mut client, peer);
+    }
+    deliver(&mut client, &mut server, local);
+    let finished = match server.stream_recv(stream, &mut buffer) {
+        Ok((0, finished)) => finished,
+        other => panic!("expected the end of the response, got {other:?}"),
+    };
+    assert!(finished, "the edge never saw the response end");
+}
