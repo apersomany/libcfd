@@ -199,6 +199,11 @@ async fn write_h2_response(mut respond: SendResponse<Bytes>, response: Response)
     let send = write_h2_headers(&mut respond, &response)?;
     let mut writer = SendStreamWriter::new(send);
     let mut body = response.body;
+    if let Some(bytes) = body.take_bytes() {
+        writer.write_bytes(Bytes::from(bytes)).await?;
+        writer.close().await?;
+        return Ok(());
+    }
     // Watch for a reset while the origin body is idle: otherwise a client
     // that went away leaves this task waiting on the origin indefinitely.
     let mut buffer = vec![0u8; 8192];

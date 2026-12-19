@@ -115,6 +115,24 @@ impl Body {
         self.size_hint
     }
 
+    /// Takes the unread bytes of a body built with [`Body::from_bytes`], so a
+    /// transport can send them without copying them through a read buffer.
+    /// Leaves an empty body behind. Returns `None` for other bodies.
+    #[cfg_attr(not(edge_connection), allow(dead_code))]
+    pub(crate) fn take_bytes(&mut self) -> Option<Vec<u8>> {
+        if !matches!(self.inner, BodyInner::Bytes(_)) {
+            return None;
+        }
+        let BodyInner::Bytes(cursor) = std::mem::replace(&mut self.inner, BodyInner::Empty) else {
+            unreachable!("checked above");
+        };
+        self.size_hint = Some(0);
+        let position = usize::try_from(cursor.position()).unwrap_or(usize::MAX);
+        let mut bytes = cursor.into_inner();
+        bytes.drain(..position.min(bytes.len()));
+        Some(bytes)
+    }
+
     /// Reads the whole body into memory.
     pub async fn collect(&mut self) -> std::io::Result<Vec<u8>> {
         let mut buffer = Vec::new();
@@ -151,6 +169,22 @@ impl std::fmt::Debug for Body {
 #[cfg(all(test, edge_connection))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn take_bytes_returns_only_the_unread_bytes() {
+        use futures_util::io::AsyncReadExt as _;
+        let mut body = Body::from_bytes(b"hello world".to_vec());
+        let mut first = [0u8; 6];
+        body.read_exact(&mut first).await.unwrap();
+        assert_eq!(body.take_bytes().as_deref(), Some(&b"world"[..]));
+        assert_eq!(body.size_hint(), Some(0));
+        assert_eq!(body.take_bytes().as_deref(), None);
+        assert!(
+            Body::from_reader(futures_util::io::empty())
+                .take_bytes()
+                .is_none()
+        );
+    }
 
     #[test]
     fn tcp_request_sets_destination_uri() {
