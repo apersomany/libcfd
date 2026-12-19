@@ -42,6 +42,7 @@
 
 - HTTP/2 advertises 1 MiB receive windows per stream and per connection, as cloudflared does, instead of h2's 64 KiB. Request bodies used to arrive at most 64 KiB per round trip to the edge, about 3 MiB/s at a 20 ms round trip.
 - HTTP/2 sends a `Body::from_bytes` response body as it is, in pieces as large as the edge's flow-control window allows, instead of copying it through an 8 KiB buffer into a new allocation per piece. Response headers are serialized without an allocation per header.
+- QUIC writes the response preamble (signature, version and connect response) in one write instead of three, sends a `Body::from_bytes` body in one write, and copies other response bodies in 32 KiB pieces instead of 8 KiB.
 
 ## 0.4.1
 

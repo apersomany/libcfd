@@ -7,7 +7,7 @@ use futures_util::io::{AsyncReadExt, AsyncWriteExt};
 use libcfd_rpc::quic::{
     ConnectRequest, ConnectResponse, ConnectionType, DATA_STREAM_PROTOCOL_SIGNATURE, HTTP_HOST_KEY,
     HTTP_METHOD_KEY, HTTP_STATUS_KEY, PROTOCOL_V1, RPC_STREAM_PROTOCOL_SIGNATURE,
-    read_connect_request, write_connect_response,
+    encode_connect_response, read_connect_request,
 };
 use libcfd_rpc::{AsyncStream, CloudflaredHandler};
 
@@ -151,13 +151,9 @@ async fn handle_quic_http(
     }
 
     let mut body = response.body;
-    let copied = futures_util::io::copy(&mut body, &mut response_stream).await;
-    match copied {
-        Ok(_) => {}
-        Err(error) => {
-            stream.cancel_write();
-            return Err(Error::edge_io(error));
-        }
+    if let Err(error) = write_body(&mut body, &mut response_stream).await {
+        stream.cancel_write();
+        return Err(Error::edge_io(error));
     }
     tracing::trace!(stream = stream.id(), "response sent");
 
@@ -261,14 +257,40 @@ async fn write_stream_error(stream: &QuicStream, message: &str) -> Result<()> {
     Ok(())
 }
 
+/// Writes the data-stream signature, protocol version and connect response
+/// in one write, so they leave in as few packets as possible.
 async fn write_response_preamble(
     stream: &mut QuicStream,
     response: &ConnectResponse,
 ) -> Result<()> {
-    stream.write_all(&DATA_STREAM_PROTOCOL_SIGNATURE).await?;
-    stream.write_all(PROTOCOL_V1).await?;
-    write_connect_response(stream, response).await?;
+    let message = encode_connect_response(response);
+    let mut preamble = Vec::with_capacity(
+        DATA_STREAM_PROTOCOL_SIGNATURE.len() + PROTOCOL_V1.len() + message.len(),
+    );
+    preamble.extend_from_slice(&DATA_STREAM_PROTOCOL_SIGNATURE);
+    preamble.extend_from_slice(PROTOCOL_V1);
+    preamble.extend_from_slice(&message);
+    stream.write_all(&preamble).await?;
     Ok(())
+}
+
+/// Bytes read from a streaming response body per write to the QUIC stream.
+const BODY_CHUNK_SIZE: usize = 32 * 1024;
+
+/// Copies a response body to the stream: a [`Body::from_bytes`] body in one
+/// write, any other body in chunks of [`BODY_CHUNK_SIZE`].
+async fn write_body(body: &mut Body, stream: &mut QuicStream) -> std::io::Result<()> {
+    if let Some(bytes) = body.take_bytes() {
+        return stream.write_all(&bytes).await;
+    }
+    let mut buffer = vec![0u8; BODY_CHUNK_SIZE];
+    loop {
+        let length = body.read(&mut buffer).await?;
+        if length == 0 {
+            return Ok(());
+        }
+        stream.write_all(&buffer[..length]).await?;
+    }
 }
 
 fn build_request(connect: &ConnectRequest, body: Body) -> Result<Request> {
