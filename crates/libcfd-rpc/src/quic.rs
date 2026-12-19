@@ -92,13 +92,37 @@ pub async fn write_connect_response<S: AsyncStream + Unpin>(
     crate::io::write_raw(stream, &bytes).await
 }
 
+/// Words of a single-segment message holding `text` bytes of top-level text
+/// plus `metadata` (a list of key/value structs), with `fixed_words` for
+/// the root pointer and struct. Sizing the first segment this way keeps the
+/// message in one segment without the default 8 KiB first allocation.
+fn connect_message_words(fixed_words: usize, text: usize, metadata: &[(String, String)]) -> u32 {
+    // Text is NUL-terminated and padded to whole words.
+    let text_words = |length: usize| (length + 8) / 8;
+    let entries: usize = metadata
+        .iter()
+        .map(|(key, value)| 2 + text_words(key.len()) + text_words(value.len()))
+        .sum();
+    let words = fixed_words + text_words(text) + 1 + entries;
+    u32::try_from(words).unwrap_or(u32::MAX)
+}
+
+fn connect_message_builder(words: u32) -> capnp::message::Builder<capnp::message::HeapAllocator> {
+    capnp::message::Builder::new(capnp::message::HeapAllocator::new().first_segment_words(words))
+}
+
 /// Encodes a `ConnectResponse` into framed Cap'n Proto message bytes.
 ///
 /// Matches cloudflared's `ConnectResponse.ToPogs`: the error field stays a
 /// null pointer when empty (capnp-go leaves it unset), keeping the wire
 /// bytes identical to the reference implementation.
 pub fn encode_connect_response(response: &ConnectResponse) -> Vec<u8> {
-    let mut message = capnp::message::Builder::new_default();
+    // Root pointer, then a struct with two pointers (error, metadata).
+    let mut message = connect_message_builder(connect_message_words(
+        3,
+        response.error.len(),
+        &response.metadata,
+    ));
     let mut root = message.init_root::<metadata_protocol::connect_response::Builder>();
     if !response.error.is_empty() {
         root.set_error(&response.error);
@@ -116,7 +140,13 @@ pub fn encode_connect_response(response: &ConnectResponse) -> Vec<u8> {
 
 /// Encodes a `ConnectRequest` into framed Cap'n Proto message bytes.
 pub fn encode_connect_request(request: &ConnectRequest) -> Vec<u8> {
-    let mut message = capnp::message::Builder::new_default();
+    // Root pointer, then a struct with one data word (type) and two pointers
+    // (dest, metadata).
+    let mut message = connect_message_builder(connect_message_words(
+        4,
+        request.destination.len(),
+        &request.metadata,
+    ));
     let mut root = message.init_root::<metadata_protocol::connect_request::Builder>();
     root.set_dest(&request.destination);
     root.set_type(request.connection_type.to_capnp());
