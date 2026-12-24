@@ -35,17 +35,12 @@ pub(crate) async fn post_empty(
     let host = uri
         .host()
         .ok_or_else(|| Error::quick_tunnel_response("missing host"))?;
+    // An IPv6 literal is bracketed in a URL but not as an address.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
     let port = uri.port_u16().unwrap_or(443);
-    let path = if uri.path().is_empty() {
-        "/"
-    } else {
-        uri.path()
-    };
-    let query = uri
-        .query()
-        .map(|query| format!("?{query}"))
-        .unwrap_or_default();
-
     let server_name = ServerName::try_from(host.to_string())
         .map_err(|error| Error::quick_tunnel_response(format!("invalid host: {error}")))?;
 
@@ -54,13 +49,7 @@ pub(crate) async fn post_empty(
         .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(configuration));
 
-    let mut request = format!(
-        "POST {path}{query} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n"
-    );
-    for (name, value) in headers {
-        request.push_str(&format!("{name}: {value}\r\n"));
-    }
-    request.push_str("\r\n");
+    let request = request_head(&uri, headers);
 
     let response = tokio::time::timeout(timeout, async {
         let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
@@ -99,6 +88,32 @@ pub(crate) async fn post_empty(
     })??;
 
     parse_http_response(&response.bytes, response.unclean_close)
+}
+
+/// Builds the head of the bodyless POST request.
+fn request_head(uri: &http::Uri, headers: &[(HeaderName, String)]) -> String {
+    let path = if uri.path().is_empty() {
+        "/"
+    } else {
+        uri.path()
+    };
+    let query = uri
+        .query()
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    let host = uri.host().unwrap_or_default();
+    let host = match uri.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let mut request = format!(
+        "POST {path}{query} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n"
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request
 }
 
 /// The raw bytes of a response and whether the connection ended without a
@@ -293,7 +308,7 @@ mod tests {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
-    use super::{connect_any, parse_http_response, post_empty, read_response};
+    use super::{connect_any, parse_http_response, post_empty, read_response, request_head};
     use crate::error::Error;
     use crate::tunnel::Error as TunnelError;
 
@@ -323,6 +338,40 @@ mod tests {
             }
             other => panic!("expected a timed-out request, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn request_host_header_names_a_non_default_port() {
+        let head = |url: &str| request_head(&url.parse().unwrap(), &[]);
+        assert!(
+            head("https://api.example.com:8443/tunnel")
+                .starts_with("POST /tunnel HTTP/1.1\r\nHost: api.example.com:8443\r\n")
+        );
+        assert!(
+            head("https://api.example.com/tunnel")
+                .starts_with("POST /tunnel HTTP/1.1\r\nHost: api.example.com\r\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv6_literal_service_url_is_connected_to() {
+        // Nothing listens on the port, so the request must fail to connect.
+        let error = post_empty(
+            "https://[::1]:1/tunnel",
+            &[],
+            std::time::Duration::from_secs(5),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::Tunnel(TunnelError::QuickTunnelRequest(ref error))
+                    if error.kind() != std::io::ErrorKind::InvalidInput
+            ),
+            "{error:?}"
+        );
     }
 
     /// Yields `data`, then fails the way rustls does when the peer closes
