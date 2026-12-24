@@ -221,22 +221,27 @@ where
             // Nothing is in flight, so do not wait for an edge that may not answer.
             connection.abrupt_shutdown(h2::Reason::NO_ERROR);
         }
-        let drain = async {
-            while stream_tasks.join_next().await.is_some() {}
-            if !control_joined && let Some(task) = control_task.as_mut() {
-                let _ = task.await;
-                control_joined = true;
-            }
-        };
-        tokio::pin!(drain);
-        // The connection must still be driven while streams and unregister use it.
+        // The connection must still be driven while streams and unregister use it, and the edge
+        // sends requests here until it reads the GOAWAY. `accept` ends once every stream has
+        // finished and its last frames are flushed.
         let _ = tokio::time::timeout(shared.grace_period, async {
-            tokio::select! {
-                _ = &mut drain => {}
-                _ = std::future::poll_fn(|context| connection.poll_closed(context)) => return,
+            loop {
+                tokio::select! {
+                    request = connection.accept() => match request {
+                        Some(Ok((request, respond))) => {
+                            let shared = shared.clone();
+                            stream_tasks.spawn(streams::handle_stream(request, respond, shared));
+                        }
+                        _ => return,
+                    },
+                    Some(_) = stream_tasks.join_next() => {}
+                    _ = async { control_task.as_mut().expect("control task to join").await },
+                        if control_task.is_some() && !control_joined =>
+                    {
+                        control_joined = true;
+                    }
+                }
             }
-            // Finished streams only buffered their last frames; flush them and the final GOAWAY.
-            let _ = std::future::poll_fn(|context| connection.poll_closed(context)).await;
         })
         .await;
     }
@@ -381,6 +386,87 @@ mod tests {
             assert_eq!(body.expect("response was cut off"), b"in-flight");
             serving.await.unwrap().unwrap();
         }
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn requests_sent_before_the_edge_reads_the_goaway_are_answered() {
+        use crate::origin::{Body, HttpResponder, Request, Response};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        const HEADERS: u8 = 1;
+        const PING: u8 = 6;
+        const GO_AWAY: u8 = 7;
+
+        // The edge's side is written as raw frames, to answer the GOAWAY late.
+        fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+            let mut frame = u32::try_from(payload.len()).unwrap().to_be_bytes()[1..].to_vec();
+            frame.extend([kind, flags]);
+            frame.extend(stream.to_be_bytes());
+            frame.extend(payload);
+            frame
+        }
+        fn get(stream: u32) -> Vec<u8> {
+            // `:method: GET`, `:path: /` and `:scheme: http` from HPACK's static table.
+            frame(HEADERS, 0x5, stream, &[0x82, 0x84, 0x86])
+        }
+        async fn read_until(
+            edge: &mut tokio::io::DuplexStream,
+            kind: u8,
+        ) -> std::io::Result<(u32, Vec<u8>)> {
+            loop {
+                let mut header = [0u8; 9];
+                edge.read_exact(&mut header).await?;
+                let length = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+                let mut payload = vec![0u8; length as usize];
+                edge.read_exact(&mut payload).await?;
+                if header[3] == kind {
+                    let stream = u32::from_be_bytes(header[5..].try_into().unwrap());
+                    return Ok((stream, payload));
+                }
+            }
+        }
+
+        let (mut edge, server_io) = tokio::io::duplex(64 * 1024);
+        edge.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .unwrap();
+        edge.write_all(&frame(4, 0, 0, &[])).await.unwrap();
+        edge.write_all(&get(1)).await.unwrap();
+        let server = server_builder().handshake(server_io).await.unwrap();
+        let (responder_tx, mut responder_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared =
+            test_support::shared(Origin::http(move |_: Request, respond: HttpResponder| {
+                responder_tx.send(respond).unwrap();
+            }));
+        let serving = tokio::spawn(serve_connection(server, shared.clone()));
+        let answer = |respond: HttpResponder| {
+            respond.send(Response::new(
+                http::StatusCode::OK,
+                http::HeaderMap::new(),
+                Body::empty(),
+            ));
+        };
+
+        let slow = responder_rx.recv().await.unwrap();
+        shared.shutdown.fire();
+        read_until(&mut edge, GO_AWAY).await.unwrap();
+        // The edge sent this before the GOAWAY reached it.
+        edge.write_all(&get(3)).await.unwrap();
+        let (_, ping) = read_until(&mut edge, PING).await.unwrap();
+        edge.write_all(&frame(PING, 1, 0, &ping)).await.unwrap();
+        let late = tokio::time::timeout(Duration::from_secs(2), responder_rx.recv())
+            .await
+            .expect("a request that arrived during shutdown was not served");
+        answer(late.unwrap());
+        assert_eq!(read_until(&mut edge, HEADERS).await.unwrap().0, 3);
+        answer(slow);
+        assert_eq!(read_until(&mut edge, HEADERS).await.unwrap().0, 1);
+        tokio::time::timeout(Duration::from_secs(2), serving)
+            .await
+            .expect("shutdown did not end with the last request")
+            .unwrap()
+            .unwrap();
     }
 
     #[cfg(feature = "quick-tunnel")]
