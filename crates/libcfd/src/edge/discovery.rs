@@ -255,8 +255,9 @@ async fn query_srv(
     configure_socket: Option<&ConfigureSocket>,
 ) -> io::Result<Vec<(String, u16)>> {
     let mut question_name = Vec::new();
-    encode_name(&mut question_name, service)?;
-    encode_name(&mut question_name, protocol)?;
+    // SRV service and protocol labels start with an underscore (RFC 2782).
+    encode_name(&mut question_name, &format!("_{service}"))?;
+    encode_name(&mut question_name, &format!("_{protocol}"))?;
     encode_name(&mut question_name, name)?;
     question_name.push(0);
 
@@ -533,20 +534,34 @@ mod tests {
         bytes
     }
 
-    #[test]
-    fn srv_query_name_encodes_length_prefixed_labels() {
-        let mut output = Vec::new();
-        encode_name(&mut output, "v2-origintunneld").unwrap();
-        encode_name(&mut output, "tcp").unwrap();
-        encode_name(&mut output, "argotunnel.com").unwrap();
-        output.push(0);
+    #[tokio::test]
+    async fn srv_query_asks_for_the_underscored_service_name() {
+        let resolver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let resolver_address = resolver.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut query = vec![0u8; 512];
+            let (length, client) = resolver.recv_from(&mut query).await.unwrap();
+            // An empty answer ends the lookup.
+            let identifier = u16::from_be_bytes([query[0], query[1]]);
+            let answer = dns_header(identifier, STANDARD_RESPONSE_FLAGS, 0, 0);
+            resolver.send_to(&answer, client).await.unwrap();
+            query[12..length].to_vec()
+        });
+
+        query_srv(
+            resolver_address,
+            "us-v2-origintunneld",
+            SRV_PROTOCOL,
+            SRV_NAME,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let question = server.await.unwrap();
         assert_eq!(
-            output,
-            [
-                16, b'v', b'2', b'-', b'o', b'r', b'i', b'g', b'i', b'n', b't', b'u', b'n', b'n',
-                b'e', b'l', b'd', 3, b't', b'c', b'p', 10, b'a', b'r', b'g', b'o', b't', b'u',
-                b'n', b'n', b'e', b'l', 3, b'c', b'o', b'm', 0
-            ]
+            question.escape_ascii().to_string(),
+            r"\x14_us-v2-origintunneld\x04_tcp\nargotunnel\x03com\x00\x00!\x00\x01"
         );
     }
 
