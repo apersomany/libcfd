@@ -305,8 +305,11 @@ impl QuicStream {
             .map(quinn::SendStream::stopped);
         async move {
             match stopped {
+                // A response the edge has received whole is not a stop.
                 Some(stopped) => {
-                    let _ = stopped.await;
+                    if matches!(stopped.await, Ok(None)) {
+                        std::future::pending::<()>().await;
+                    }
                 }
                 None => std::future::pending().await,
             }
@@ -527,6 +530,52 @@ mod tests {
         assert!(
             ended.is_ok(),
             "the stream task kept waiting on the origin body after the edge stopped the stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn quinn_http_stream_ends_when_edge_stops_it_before_the_response() {
+        use crate::origin::{HttpResponder, Origin, Request};
+        use libcfd_rpc::quic::{
+            ConnectRequest, ConnectionType, DATA_STREAM_PROTOCOL_SIGNATURE, PROTOCOL_V1,
+            encode_connect_request,
+        };
+
+        let (connector, edge, _connector_endpoint, _edge_endpoint) = connected_pair().await;
+        let (kept_tx, kept) = std::sync::mpsc::channel();
+        let origin = Origin::http(move |_: Request, respond: HttpResponder| {
+            // A long poll: the handler holds its responder.
+            kept_tx.send(respond).unwrap();
+        });
+        let serving = tokio::spawn(async move {
+            let (send, receive) = connector.accept_bi().await.unwrap();
+            let configuration_handler =
+                crate::edge::configuration::EdgeConfigurationHandler::new(None);
+            let stream = QuicStream::new(Some(send), Some(receive));
+            super::super::serve::serve_stream(&origin, &configuration_handler, stream).await
+        });
+
+        let (mut send, mut receive) = edge.open_bi().await.unwrap();
+        let mut request = DATA_STREAM_PROTOCOL_SIGNATURE.to_vec();
+        request.extend_from_slice(PROTOCOL_V1);
+        request.extend(encode_connect_request(&ConnectRequest {
+            destination: "http://localhost/events".into(),
+            connection_type: ConnectionType::Http,
+            metadata: vec![("HttpMethod".into(), "GET".into())],
+        }));
+        send.write_all(&request).await.unwrap();
+        send.finish().unwrap();
+        let _responder =
+            tokio::task::spawn_blocking(move || kept.recv_timeout(Duration::from_secs(2)).unwrap())
+                .await
+                .unwrap();
+
+        // The visitor goes away: the edge stops the response.
+        receive.stop(VarInt::from_u32(0)).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(2), serving).await;
+        assert!(
+            ended.is_ok(),
+            "the stream task kept waiting for the handler after the edge stopped the stream"
         );
     }
 }

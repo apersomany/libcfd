@@ -127,6 +127,7 @@ async fn quiche_close_and_wait_emits_connection_close_before_stopping_driver() {
         connection: client,
         read_wakers: HashMap::new(),
         write_wakers: HashMap::new(),
+        stop_wakers: HashMap::new(),
         accepted: HashSet::from([0]),
         finished: VecDeque::new(),
         established: true,
@@ -195,6 +196,7 @@ async fn driven_pair_with(round_trip: Duration) -> (QuicConnection, quiche::Conn
         connection: client,
         read_wakers: HashMap::new(),
         write_wakers: HashMap::new(),
+        stop_wakers: HashMap::new(),
         accepted: HashSet::from([0]),
         finished: VecDeque::new(),
         established: true,
@@ -731,6 +733,69 @@ async fn quiche_stream_stopped_after_its_response_finished_is_released() {
     assert!(
         matches!(state, Err(quiche::Error::InvalidStreamState(1))),
         "the stopped stream is still held: {state:?}"
+    );
+}
+
+#[tokio::test]
+async fn quiche_http_stream_ends_when_edge_stops_it_before_the_response() {
+    use crate::origin::{HttpResponder, Origin, Request};
+    use libcfd_rpc::quic::{
+        ConnectRequest, ConnectionType, DATA_STREAM_PROTOCOL_SIGNATURE, PROTOCOL_V1,
+        encode_connect_request,
+    };
+
+    let (connection, mut server, peer_socket) = driven_pair().await;
+    let connection = Arc::new(connection);
+    let mut request = DATA_STREAM_PROTOCOL_SIGNATURE.to_vec();
+    request.extend_from_slice(PROTOCOL_V1);
+    request.extend(encode_connect_request(&ConnectRequest {
+        destination: "http://localhost/events".into(),
+        connection_type: ConnectionType::Http,
+        metadata: vec![("HttpMethod".into(), "GET".into())],
+    }));
+    server.stream_send(1, &request, true).unwrap();
+    let (kept_tx, kept) = std::sync::mpsc::channel();
+    let origin = Origin::http(move |_: Request, respond: HttpResponder| {
+        // A long poll: the handler holds its responder.
+        kept_tx.send(respond).unwrap();
+    });
+    let mut serving = tokio::spawn({
+        let connection = connection.clone();
+        async move {
+            let stream = connection.accept_stream().await?.expect("a request stream");
+            let configuration_handler =
+                crate::edge::configuration::EdgeConfigurationHandler::new(None);
+            super::super::serve::serve_stream(&origin, &configuration_handler, stream).await
+        }
+    });
+
+    let _responder = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            exchange(&mut server, &peer_socket).await;
+            if let Ok(responder) = kept.try_recv() {
+                break responder;
+            }
+        }
+    })
+    .await
+    .expect("the handler must get the request");
+
+    // The visitor goes away: the edge stops the response.
+    server
+        .stream_shutdown(1, quiche::Shutdown::Read, 0)
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                joined = &mut serving => return joined,
+                () = exchange(&mut server, &peer_socket) => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the stream task kept waiting for the handler after the edge stopped the stream"
     );
 }
 

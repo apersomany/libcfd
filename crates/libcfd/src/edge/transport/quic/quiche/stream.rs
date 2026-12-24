@@ -47,6 +47,7 @@ impl Drop for Shared {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.read_wakers.remove(&self.stream_identifier);
         guard.write_wakers.remove(&self.stream_identifier);
+        guard.stop_wakers.remove(&self.stream_identifier);
         // The control stream (id 0) is never handed to the serve loop.
         if self.stream_identifier != 0 {
             guard.accepted.remove(&self.stream_identifier);
@@ -173,11 +174,11 @@ impl QuicStream {
                 return Poll::Ready(());
             }
             // quiche answers a STOP_SENDING with a reset and marks the stream
-            // writable, so the driver wakes write wakers when it arrives.
+            // writable, which the driver looks for.
             match guard.connection.stream_capacity(shared.stream_identifier) {
                 Ok(_) => {
                     guard
-                        .write_wakers
+                        .stop_wakers
                         .insert(shared.stream_identifier, context.waker().clone());
                     Poll::Pending
                 }
@@ -283,9 +284,13 @@ impl AsyncWrite for QuicStream {
                 Err(error) => return Poll::Ready(Err(stream_error(error))),
             }
             // Wake for partial writes even if the body is larger than the peer's window.
-            let _ = guard
+            // It fails for a stream quiche already released, which stream_send only reports as blocked.
+            if let Err(error) = guard
                 .connection
-                .stream_writable(this.shared.stream_identifier, 1);
+                .stream_writable(this.shared.stream_identifier, 1)
+            {
+                return Poll::Ready(Err(stream_error(error)));
+            }
             guard
                 .write_wakers
                 .insert(this.shared.stream_identifier, context.waker().clone());

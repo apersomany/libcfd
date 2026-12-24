@@ -28,6 +28,10 @@ pub(crate) struct Inner {
     pub(crate) connection: quiche::Connection,
     pub(crate) read_wakers: HashMap<u64, Waker>,
     pub(crate) write_wakers: HashMap<u64, Waker>,
+    /// Tasks waiting for the edge to stop a stream. Woken only by a stop:
+    /// quiche lists every idle stream as writable, so waking them like
+    /// writers would wake every open stream on each packet.
+    pub(crate) stop_wakers: HashMap<u64, Waker>,
     /// Streams handed to the serve loop and still held; the control stream
     /// (id 0) is served by the RPC client, not the request path.
     pub(crate) accepted: HashSet<u64>,
@@ -99,6 +103,7 @@ impl QuicConnection {
             connection,
             read_wakers: HashMap::new(),
             write_wakers: HashMap::new(),
+            stop_wakers: HashMap::new(),
             accepted: HashSet::from([0]),
             finished: VecDeque::new(),
             established: false,
@@ -244,8 +249,12 @@ impl QuicConnection {
         for waker in guard.write_wakers.values() {
             waker.wake_by_ref();
         }
+        for waker in guard.stop_wakers.values() {
+            waker.wake_by_ref();
+        }
         guard.read_wakers.clear();
         guard.write_wakers.clear();
+        guard.stop_wakers.clear();
         self.notify.notify_one();
         let current = *self.sequence_tx.borrow();
         let _ = self.sequence_tx.send(current.wrapping_add(1));
@@ -414,7 +423,7 @@ pub(crate) async fn drive(
             _ = &mut notified => {}
             result = socket.readable() => {
                 if let Err(error) = result {
-                    let (wake_read, wake_write) = {
+                    let (wake_read, wake_write, wake_stop) = {
                         let mut guard = inner.lock().unwrap();
                         guard.closed = true;
                         guard
@@ -431,12 +440,17 @@ pub(crate) async fn drive(
                                 .drain()
                                 .map(|(_, waker)| waker)
                                 .collect::<Vec<_>>(),
+                            guard
+                                .stop_wakers
+                                .drain()
+                                .map(|(_, waker)| waker)
+                                .collect::<Vec<_>>(),
                         )
                     };
                     for waker in wake_read {
                         waker.wake();
                     }
-                    for waker in wake_write {
+                    for waker in wake_write.into_iter().chain(wake_stop) {
                         waker.wake();
                     }
                     let _ = sequence_tx.send(sequence.wrapping_add(1));
@@ -512,6 +526,10 @@ pub(crate) async fn drive(
             for identifier in guard.connection.writable() {
                 if let Some(waker) = guard.write_wakers.remove(&identifier) {
                     wake_write.push(waker);
+                } else if guard.stop_wakers.contains_key(&identifier) {
+                    if guard.connection.stream_capacity(identifier).is_err() {
+                        wake_write.extend(guard.stop_wakers.remove(&identifier));
+                    }
                 } else if !guard.accepted.contains(&identifier) {
                     // quiche keeps a stream the edge stopped until the stop
                     // is reported. No handle is left to write to this one, so
@@ -538,6 +556,7 @@ pub(crate) async fn drive(
                 guard.close_reason = Some(describe_close(&guard.connection));
                 wake_read.extend(guard.read_wakers.drain().map(|(_, waker)| waker));
                 wake_write.extend(guard.write_wakers.drain().map(|(_, waker)| waker));
+                wake_write.extend(guard.stop_wakers.drain().map(|(_, waker)| waker));
             }
             closed
         };

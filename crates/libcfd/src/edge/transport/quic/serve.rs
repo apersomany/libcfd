@@ -19,8 +19,8 @@ use crate::edge::control::RPC_TIMEOUT;
 use crate::edge::transport::quic::{QuicConnection, QuicStream};
 use crate::error::{Error, Result};
 use crate::origin::{
-    Body, CopyBuffer, HttpResponder, Origin, Request, Response, TcpResponder, WebSocketResponder,
-    pump, wait_outcome,
+    Body, CopyBuffer, HttpResponder, Origin, Request, Response, Stream, TcpResponder,
+    WebSocketResponder, pump, wait_outcome,
 };
 
 const HEADER_KEY_PREFIX: &str = "HttpHeader:";
@@ -175,7 +175,7 @@ async fn handle_quic_http(
     let method = request.method.clone();
     let (responder, receiver) = HttpResponder::channel();
     origin.http.handle(request, responder);
-    let response = match wait_outcome(receiver).await {
+    let response = match wait_for_origin(&stream, receiver).await? {
         Ok(response) => response.without_forbidden_body(&method),
         Err(message) => return write_stream_error(&stream, &message).await,
     };
@@ -222,7 +222,7 @@ async fn handle_quic_websocket(
     let request = build_request(&connect, Body::empty())?;
     let (responder, receiver) = WebSocketResponder::channel();
     websocket.connect(request, responder);
-    let connection = match wait_outcome(receiver).await {
+    let connection = match wait_for_origin(&stream, receiver).await? {
         Ok(connection) => connection,
         Err(message) => return write_stream_error(&stream, &message).await,
     };
@@ -235,8 +235,7 @@ async fn handle_quic_websocket(
     };
     write_response_preamble(&mut response_stream, &connect_response).await?;
 
-    pump(connection.origin, stream.clone(), stream.clone()).await;
-    Ok(())
+    pump_until_stopped(connection.origin, &stream).await
 }
 
 async fn handle_quic_tcp(
@@ -250,7 +249,7 @@ async fn handle_quic_tcp(
     let request = Request::tcp(&connect.destination);
     let (responder, receiver) = TcpResponder::channel();
     tcp.connect(request, responder);
-    let origin_stream = match wait_outcome(receiver).await {
+    let origin_stream = match wait_for_origin(&stream, receiver).await? {
         Ok(origin_stream) => origin_stream,
         Err(message) => return write_stream_error(&stream, &message).await,
     };
@@ -258,8 +257,7 @@ async fn handle_quic_tcp(
     let mut response_stream = stream.clone();
     write_response_preamble(&mut response_stream, &ConnectResponse::default()).await?;
 
-    pump(origin_stream, stream.clone(), stream.clone()).await;
-    Ok(())
+    pump_until_stopped(origin_stream, &stream).await
 }
 
 /// Handles edge-initiated RPC streams: the edge bootstraps the connector's
@@ -292,6 +290,32 @@ async fn serve_rpc_stream<S: AsyncStream>(
             Ok(())
         }
     }
+}
+
+/// Waits for the handler's outcome, or fails once the edge stops the stream,
+/// so a visitor that leaves before the origin answers does not keep the
+/// stream open for as long as the handler takes.
+async fn wait_for_origin<T>(
+    stream: &QuicStream,
+    receiver: tokio::sync::oneshot::Receiver<std::result::Result<T, String>>,
+) -> Result<std::result::Result<T, String>> {
+    tokio::select! {
+        outcome = wait_outcome(receiver) => Ok(outcome),
+        () = stream.stopped() => Err(stopped_error(stream)),
+    }
+}
+
+/// Pumps a WebSocket or TCP stream until both directions end or the edge
+/// stops the stream.
+async fn pump_until_stopped(origin: Stream, stream: &QuicStream) -> Result<()> {
+    tokio::select! {
+        () = pump(origin, stream.clone(), stream.clone()) => Ok(()),
+        () = stream.stopped() => Err(stopped_error(stream)),
+    }
+}
+
+fn stopped_error(stream: &QuicStream) -> Error {
+    Error::quic(format!("edge stopped stream {}", stream.id()))
 }
 
 async fn write_stream_error(stream: &QuicStream, message: &str) -> Result<()> {
