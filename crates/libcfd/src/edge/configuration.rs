@@ -93,14 +93,14 @@ pub(crate) fn parse_remote_configuration(
 ) -> Result<RemoteConfiguration, String> {
     #[derive(Deserialize)]
     struct IngressRule {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::tunnel::null_as_default")]
         hostname: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::tunnel::null_as_default")]
         service: String,
     }
     #[derive(Deserialize)]
     struct IngressConfiguration {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::tunnel::null_as_default")]
         ingress: Vec<IngressRule>,
     }
     let parsed: IngressConfiguration = serde_json::from_slice(configuration)
@@ -148,6 +148,19 @@ mod tests {
     fn remote_configuration_empty_ingress_yields_no_hostnames() {
         let remote = parse_remote_configuration(1, br#"{"ingress":[]}"#).unwrap();
         assert!(remote.hostnames.is_empty());
+    }
+
+    /// Go writes an empty slice that was never set as `null`, and reads
+    /// `null` as "not set".
+    #[test]
+    fn remote_configuration_accepts_null_fields() {
+        let remote = parse_remote_configuration(1, br#"{"ingress":null}"#).unwrap();
+        assert!(remote.hostnames.is_empty());
+
+        let configuration =
+            br#"{"ingress":[{"hostname":"a.example.com","service":"http://localhost:80"},{"hostname":null,"service":"http_status:404"}]}"#;
+        let remote = parse_remote_configuration(2, configuration).unwrap();
+        assert_eq!(remote.hostnames, vec!["a.example.com"]);
     }
 
     #[test]

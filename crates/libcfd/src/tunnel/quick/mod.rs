@@ -107,24 +107,24 @@ impl QuickTunnel {
 
 #[derive(Deserialize)]
 struct QuickTunnelResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_as_default")]
     success: bool,
     #[serde(default)]
     result: Option<QuickTunnelResult>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_as_default")]
     errors: Vec<QuickTunnelError>,
 }
 
 #[derive(Deserialize)]
 struct QuickTunnelResult {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_as_default")]
     #[serde(rename = "id")]
     identifier: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_as_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_as_default")]
     hostname: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_as_default")]
     account_tag: String,
     #[serde(default)]
     #[serde(with = "crate::tunnel::secret")]
@@ -133,9 +133,9 @@ struct QuickTunnelResult {
 
 #[derive(Debug, Deserialize)]
 struct QuickTunnelError {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_as_default")]
     code: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_as_default")]
     message: String,
 }
 
@@ -260,6 +260,14 @@ mod tests {
         );
         assert_eq!(tunnel.hostname, "random.trycloudflare.com");
         assert_eq!(tunnel.account_tag, "abc123");
+        assert_eq!(tunnel.tunnel_secret, b"secret");
+    }
+
+    #[test]
+    fn quick_response_accepts_null_for_unset_fields() {
+        let body = br#"{"success":true,"result":{"id":"6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f","name":null,"hostname":"random.trycloudflare.com","account_tag":"abc123","secret":"c2VjcmV0"},"errors":null}"#;
+        let tunnel = parse_response(body).unwrap();
+        assert_eq!(tunnel.name, "");
         assert_eq!(tunnel.tunnel_secret, b"secret");
     }
 

@@ -45,6 +45,7 @@
 - A tunnel whose id is not a UUID fails at once with `InvalidTunnelIdentifier`: `EdgeConnector::run` checks it before connecting, and `create_quick_tunnel` rejects a response that carries one, as cloudflared does. The run used to connect to the edge, fail and reconnect forever without returning the error.
 - WebSocket and TCP streams flush what they write to the origin. An origin stream that buffers, such as a TLS connection whose socket is full or a `BufWriter`, could keep the last part of what the client sent until the client sent more, so both sides waited on each other.
 - `NamedTunnel::from_token` accepts a token with line breaks in it, such as the one at the end of a token file, as cloudflared does. It used to fail with "token is not valid base64". Base64 secrets in credentials files get the same treatment.
+- A remote configuration with `"ingress":null` or a null rule field, and a quick tunnel API response with `"errors":null`, are accepted. That is how Go services write an empty list, and cloudflared reads it as one; libcfd used to reject the whole configuration or the created tunnel.
 
 ### Performance
 
