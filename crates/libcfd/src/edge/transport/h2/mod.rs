@@ -116,6 +116,9 @@ fn server_builder() -> h2::server::Builder {
     let mut builder = h2::server::Builder::new();
     builder
         .max_concurrent_streams(u32::MAX)
+        // h2 counts the requests it rejects as malformed over the connection's whole life and
+        // closes the connection at 1024. Visitors can send such requests, so do not count them.
+        .max_local_error_reset_streams(None)
         .initial_window_size(RECEIVE_WINDOW)
         .initial_connection_window_size(RECEIVE_WINDOW);
     builder
@@ -467,6 +470,54 @@ mod tests {
             .expect("shutdown did not end with the last request")
             .unwrap()
             .unwrap();
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn malformed_requests_do_not_close_the_connection() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // A raw GET request frame; h2's own client cannot build this URL.
+        fn get(stream: u32, path: &str) -> Vec<u8> {
+            // `:method: GET`, `:scheme: http`, then `:path` with a literal value.
+            let mut headers = vec![0x82, 0x86, 0x04, u8::try_from(path.len()).unwrap()];
+            headers.extend(path.as_bytes());
+            let mut frame = u32::try_from(headers.len()).unwrap().to_be_bytes()[1..].to_vec();
+            frame.extend([1, 0x5]);
+            frame.extend(stream.to_be_bytes());
+            frame.extend(headers);
+            frame
+        }
+
+        let (mut edge, server_io) = tokio::io::duplex(1024 * 1024);
+        edge.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+            .await
+            .unwrap();
+        let server = server_builder().handshake(server_io).await.unwrap();
+        let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = test_support::shared(Origin::http(
+            move |request: crate::origin::Request, _: crate::origin::HttpResponder| {
+                request_tx.send(request.uri.path().to_string()).unwrap();
+            },
+        ));
+        let serving = tokio::spawn(serve_connection(server, shared));
+        let (mut read, mut write) = tokio::io::split(edge);
+        tokio::spawn(async move {
+            let mut discarded = vec![0; 4096];
+            while read
+                .read(&mut discarded)
+                .await
+                .is_ok_and(|length| length > 0)
+            {}
+        });
+        let malformed = (0..2000).map(|_| "/?q=<b>");
+        for (index, path) in malformed.chain(["/ok"]).enumerate() {
+            let stream = u32::try_from(index).unwrap() * 2 + 1;
+            write.write_all(&get(stream, path)).await.unwrap();
+        }
+        let served = tokio::time::timeout(Duration::from_secs(2), request_rx.recv()).await;
+        assert!(!serving.is_finished(), "the connection was closed");
+        assert_eq!(served.unwrap().unwrap(), "/ok");
     }
 
     #[cfg(feature = "quick-tunnel")]
