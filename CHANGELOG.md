@@ -39,6 +39,7 @@
 - quiche: the connection driver no longer misses wake-ups. A stream read, write or finish that happened while the driver was busy used to wait for the driver's next 50 ms poll before its packets left, adding up to 50 ms to responses and slowing transfers.
 - quiche: tunnels work on network paths that only carry smaller packets, such as many VPNs with a 1280-byte MTU. libcfd used to send 1350-byte packets from the start and quiche never goes back to smaller ones, so on a path that silently drops them small requests worked but any larger response hung. It now starts at 1200 bytes and probes for the largest size that fits; quinn already recovered by itself.
 - quiche: reading a request body again after the edge reset it, or after libcfd stopped it, fails at once. quiche reports a reset only once, so the next read used to wait until the connection ended: a handler that read again hung, and libcfd kept each request whose upload was aborted for another 5 seconds after answering it.
+- quiche: when the edge closes a connection, libcfd ends its requests and reconnects at once, as with quinn and cloudflared. It used to wait until quiche had finished draining, three probe timeouts later: about half a second at a 100 ms round trip, during which the tunnel had one connection fewer.
 
 ### Performance
 

@@ -40,6 +40,10 @@ fn handshake_in_memory(
     local: SocketAddr,
     peer: SocketAddr,
 ) -> (quiche::Connection, quiche::Connection) {
+    handshake_with(in_memory_client_config(), Duration::ZERO, local, peer)
+}
+
+fn in_memory_client_config() -> quiche::Config {
     let mut client_configuration = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
     // Ephemeral self-signed peer exists only inside this test.
     client_configuration.verify_peer(false);
@@ -50,11 +54,12 @@ fn handshake_in_memory(
     client_configuration.set_initial_max_data(CONNECTION_RECEIVE_WINDOW);
     client_configuration.set_initial_max_stream_data_bidi_remote(STREAM_RECEIVE_WINDOW);
     client_configuration.set_initial_max_streams_bidi(MAXIMUM_INCOMING_STREAMS);
-    handshake_with(client_configuration, local, peer)
+    client_configuration
 }
 
 fn handshake_with(
     mut client_configuration: quiche::Config,
+    round_trip: Duration,
     local: SocketAddr,
     peer: SocketAddr,
 ) -> (quiche::Connection, quiche::Connection) {
@@ -89,6 +94,7 @@ fn handshake_with(
                 )
                 .unwrap();
         }
+        std::thread::sleep(round_trip);
         while let Ok((length, send_information)) = server.send(&mut packet) {
             client
                 .recv(
@@ -174,12 +180,16 @@ async fn quiche_close_and_wait_emits_connection_close_before_stopping_driver() {
 /// A client `QuicConnection` driven over a real UDP socket, and the in-memory
 /// server end that the test drives by hand.
 async fn driven_pair() -> (QuicConnection, quiche::Connection, UdpSocket) {
+    driven_pair_with(Duration::ZERO).await
+}
+
+async fn driven_pair_with(round_trip: Duration) -> (QuicConnection, quiche::Connection, UdpSocket) {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let peer_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let local = socket.local_addr().unwrap();
     let peer = peer_socket.local_addr().unwrap();
     socket.connect(peer).await.unwrap();
-    let (client, server) = handshake_in_memory(local, peer);
+    let (client, server) = handshake_with(in_memory_client_config(), round_trip, local, peer);
     let inner = Arc::new(Mutex::new(Inner {
         connection: client,
         read_wakers: HashMap::new(),
@@ -473,7 +483,7 @@ fn response_crosses_a_path_with_a_1280_byte_mtu() {
     let mut configuration = client_configuration(true, None).unwrap();
     // Ephemeral self-signed peer exists only inside this test.
     configuration.verify_peer(false);
-    let (mut client, mut server) = handshake_with(configuration, local, peer);
+    let (mut client, mut server) = handshake_with(configuration, Duration::ZERO, local, peer);
     server.stream_send(1, b"request", true).unwrap();
     deliver(&mut server, &mut client, peer);
     client.stream_send(1, &[7u8; RESPONSE], true).unwrap();
@@ -531,6 +541,22 @@ async fn quiche_reads_keep_failing_after_a_reset_or_a_stop() {
             "a read after the stream ended (reset: {reset}) got {again:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn quiche_edge_close_ends_the_connection_at_once() {
+    // quiche drains for several round trips after a close, here over a second.
+    let (connection, mut server, peer_socket) = driven_pair_with(Duration::from_millis(300)).await;
+    exchange(&mut server, &peer_socket).await;
+    server.close(true, 7, b"edge restarting").unwrap();
+    exchange(&mut server, &peer_socket).await;
+
+    let accepted =
+        tokio::time::timeout(Duration::from_millis(500), connection.accept_stream()).await;
+    assert!(
+        matches!(accepted, Ok(Ok(None))),
+        "the connection stayed open after the edge closed it"
+    );
 }
 
 /// A failed send must not take the packets after it along.

@@ -461,8 +461,11 @@ pub(crate) async fn drive(
                 wake_write.extend(guard.write_wakers.drain().map(|(_, waker)| waker));
                 last_writer_retry = std::time::Instant::now();
             }
-            // The local stop signal must not skip quiche's close-frame flush and draining.
-            let closed = guard.connection.is_closed();
+            // The local stop signal must not skip quiche's close-frame flush and
+            // draining. Once the edge has closed the connection there is
+            // nothing left to send, so do not wait out quiche's draining period
+            // (three probe timeouts) before ending requests and reconnecting.
+            let closed = guard.connection.is_closed() || guard.connection.peer_error().is_some();
             if closed {
                 guard.closed = true;
                 guard.timed_out = guard.connection.is_timed_out();
