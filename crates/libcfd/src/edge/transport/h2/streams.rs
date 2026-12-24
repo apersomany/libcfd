@@ -41,7 +41,7 @@ pub(crate) async fn handle_stream(
 
 async fn handle_h2_http(
     request: http::Request<RecvStream>,
-    respond: SendResponse<Bytes>,
+    mut respond: SendResponse<Bytes>,
     shared: Arc<H2Shared>,
 ) -> Result<()> {
     let (parts, body) = request.into_parts();
@@ -54,7 +54,7 @@ async fn handle_h2_http(
     let (responder, receiver) = HttpResponder::channel();
     shared.origin.http.handle(request, responder);
     let answer = async move {
-        match wait_outcome(receiver).await {
+        match wait_for_origin(receiver, &mut respond).await? {
             Ok(response) => {
                 write_h2_response(respond, response.without_forbidden_body(&method)).await
             }
@@ -62,6 +62,22 @@ async fn handle_h2_http(
         }
     };
     answer_and_drain(answer, unread_body).await
+}
+
+/// Waits for the origin handler's outcome. Fails once the edge resets the
+/// stream, so a request whose visitor left does not keep its task until a slow
+/// handler answers.
+async fn wait_for_origin<T>(
+    receiver: tokio::sync::oneshot::Receiver<std::result::Result<T, String>>,
+    respond: &mut SendResponse<Bytes>,
+) -> Result<std::result::Result<T, String>> {
+    tokio::select! {
+        outcome = wait_outcome(receiver) => Ok(outcome),
+        reset = std::future::poll_fn(|context| respond.poll_reset(context)) => {
+            let reason = reset.map_err(|error| Error::h2(error.to_string()))?;
+            Err(Error::h2(format!("edge reset the stream: {reason}")))
+        }
+    }
 }
 
 async fn handle_h2_websocket(
@@ -79,7 +95,7 @@ async fn handle_h2_websocket(
     let request = Request::new(parts.method, parts.uri, headers, Body::empty());
     let (responder, receiver) = WebSocketResponder::channel();
     websocket.connect(request, responder);
-    let connection = match wait_outcome(receiver).await {
+    let connection = match wait_for_origin(receiver, &mut respond).await? {
         Ok(connection) => connection,
         Err(message) => return write_h2_error(respond, &message),
     };
@@ -106,7 +122,7 @@ async fn handle_h2_tcp(
     let request = Request::tcp(&host);
     let (responder, receiver) = TcpResponder::channel();
     tcp.connect(request, responder);
-    let origin_stream = match wait_outcome(receiver).await {
+    let origin_stream = match wait_for_origin(receiver, &mut respond).await? {
         Ok(origin_stream) => origin_stream,
         Err(message) => return write_h2_error(respond, &message),
     };
@@ -574,6 +590,32 @@ mod tests {
         let body = test_support::read_body(response.into_body()).await.unwrap();
         driver.abort();
         assert!(body.is_empty(), "the handler's message reached the visitor");
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn http_stream_ends_when_edge_resets_before_the_response() {
+        use super::super::test_support;
+
+        let (mut server, mut client) = test_support::pair().await;
+        // The handler keeps the responder and never answers, like a long poll.
+        let (responder_tx, _responder_rx) = std::sync::mpsc::channel();
+        let shared = test_support::shared(crate::origin::Origin::http(
+            move |_: Request, respond: HttpResponder| responder_tx.send(respond).unwrap(),
+        ));
+        let request = http::Request::get("http://localhost/poll")
+            .body(())
+            .unwrap();
+        let (_response, mut send) = client.send_request(request, false).unwrap();
+        let (request, respond) = server.accept().await.unwrap().unwrap();
+        let handling = tokio::spawn(handle_stream(request, respond, shared));
+        tokio::spawn(async move { while server.accept().await.is_some() {} });
+        send.send_reset(h2::Reason::CANCEL);
+        tokio::time::timeout(std::time::Duration::from_secs(2), handling)
+            .await
+            .expect("the stream task kept waiting for the handler after the reset")
+            .unwrap()
+            .unwrap_err();
     }
 
     #[cfg(feature = "quick-tunnel")]

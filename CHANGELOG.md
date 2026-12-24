@@ -74,6 +74,7 @@ Each of these let a visitor of a tunnel hold up or end its connections (denial o
 - quiche: a stream the edge stops after libcfd has queued the end of its response, for example because the visitor closed the page during a download, is released. quiche keeps a stopped stream until the stop is reported, and nothing asked for it once the response was finished, so each one held one of the connection's 256 incoming-stream slots until the connection ended.
 - QUIC: a request the edge stops before the origin handler has answered, for example because the visitor gave up on a long poll or a slow page, is dropped at once, as is a WebSocket or TCP stream the edge resets or stops while the origin is idle. Both used to keep a task and one of the connection's incoming-stream slots until the handler answered or the origin closed its side, possibly forever.
 - HTTP/2: the part of a request body that a handler does not read is discarded as soon as the handler drops the request. It used to be kept until the response ended, taking up the receive window that all requests on the connection share, so one upload to an endpoint that ignores it and answers with a long response (an event stream, a large download) could hold up every other upload.
+- HTTP/2: a request whose visitor leaves before the origin has answered ends at once. Its task used to wait until the handler answered, however long that took.
 
 ### Performance
 
