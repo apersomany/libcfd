@@ -54,6 +54,7 @@
 - The `tcp_forward` example works for the `tcp://` routes it describes. The edge carries `cloudflared access tcp` connections as WebSockets, but the example only set a raw TCP handler, so every connection was refused with a 502. `Origin::with_tcp` now documents that raw TCP streams come from private network routes.
 - HTTP/2: shutting down before the edge has answered the registration ends at once, as over QUIC. It used to wait for the 5-second registration timeout and then for the whole `grace_period` (35 seconds by default) when the edge stayed silent.
 - HTTP/2: requests the edge sends in the moment between unregistering and reading the connection's GOAWAY are served. They used to be left unanswered until the connection closed, and each one held up shutdown for the whole `grace_period`.
+- HTTP/2: a streamed response, WebSocket or TCP stream is no longer cut off when the edge lowers its flow-control window while libcfd is writing. The write could then report zero bytes written, which ended the stream with an error.
 
 ### Performance
 
