@@ -155,9 +155,35 @@ pub(crate) async fn drain_receive_stream(receive: &mut RecvStream, maximum_time:
     }
 }
 
+/// Answers the request and drains the part of its body that the handler did
+/// not read, as soon as the handler drops it. Unread data counts against the
+/// connection's receive window, which all streams share, so data left until a
+/// long response ends would hold up every other upload.
+pub(crate) async fn answer_and_drain(
+    answer: impl Future<Output = crate::error::Result<()>>,
+    mut unread_body: oneshot::Receiver<RecvStream>,
+) -> crate::error::Result<()> {
+    tokio::pin!(answer);
+    tokio::select! {
+        result = &mut answer => {
+            result?;
+            drain_unread_body(unread_body).await;
+            Ok(())
+        }
+        unread = &mut unread_body => {
+            let drain = async {
+                if let Ok(mut receive) = unread {
+                    drain_receive_stream(&mut receive, MAXIMUM_DRAIN_TIME).await;
+                }
+            };
+            tokio::join!(answer, drain).0
+        }
+    }
+}
+
 /// Waits briefly for the handler to drop an unread request stream and drains
 /// its remaining body inside the caller's task.
-pub(crate) async fn drain_unread_body(unread_body: oneshot::Receiver<RecvStream>) {
+async fn drain_unread_body(unread_body: oneshot::Receiver<RecvStream>) {
     let Ok(Ok(mut receive)) = tokio::time::timeout(DRAIN_READ_TIMEOUT, unread_body).await else {
         return;
     };

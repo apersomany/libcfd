@@ -22,7 +22,7 @@ use super::headers::{
     INTERNAL_UPGRADE_HEADER, RESPONSE_METADATA_CLOUDFLARED, RESPONSE_METADATA_HEADER,
     encode_response_headers,
 };
-use super::stream::{ReceiveStreamReader, SendStreamWriter, drain_unread_body};
+use super::stream::{ReceiveStreamReader, SendStreamWriter, answer_and_drain};
 use super::websocket_accept;
 
 pub(crate) async fn handle_stream(
@@ -53,14 +53,15 @@ async fn handle_h2_http(
     let request = Request::new(parts.method, parts.uri, headers, Body::from_reader(reader));
     let (responder, receiver) = HttpResponder::channel();
     shared.origin.http.handle(request, responder);
-    match wait_outcome(receiver).await {
-        Ok(response) => {
-            write_h2_response(respond, response.without_forbidden_body(&method)).await?
+    let answer = async move {
+        match wait_outcome(receiver).await {
+            Ok(response) => {
+                write_h2_response(respond, response.without_forbidden_body(&method)).await
+            }
+            Err(message) => write_h2_error(respond, &message),
         }
-        Err(message) => write_h2_error(respond, &message)?,
-    }
-    drain_unread_body(unread_body).await;
-    Ok(())
+    };
+    answer_and_drain(answer, unread_body).await
 }
 
 async fn handle_h2_websocket(
@@ -302,6 +303,8 @@ fn request_host(parts: &http::request::Parts) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "quick-tunnel")]
+    use std::time::Duration;
 
     #[cfg(feature = "quick-tunnel")]
     #[tokio::test]
@@ -339,6 +342,78 @@ mod tests {
             String::from_utf8(reply).unwrap(),
             r#"{"lastAppliedVersion":2,"err":null}"#
         );
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn unread_body_does_not_hold_up_other_uploads_during_a_long_response() {
+        use super::super::test_support;
+
+        /// Uploads `length` bytes and returns the response once they are sent.
+        async fn upload(
+            client: h2::client::SendRequest<Bytes>,
+            path: &str,
+            length: usize,
+        ) -> h2::client::ResponseFuture {
+            let request = http::Request::post(format!("http://localhost{path}"))
+                .body(())
+                .unwrap();
+            let (response, mut send) = client
+                .ready()
+                .await
+                .unwrap()
+                .send_request(request, false)
+                .unwrap();
+            let mut data = Bytes::from(vec![0; length]);
+            while !data.is_empty() {
+                send.reserve_capacity(data.len());
+                let capacity = std::future::poll_fn(|context| send.poll_capacity(context)).await;
+                let chunk = data.split_to(capacity.unwrap().unwrap().min(data.len()));
+                send.send_data(chunk, data.is_empty()).unwrap();
+            }
+            response
+        }
+
+        let (mut server, client) = test_support::pair().await;
+        let shared = test_support::shared(crate::origin::Origin::http(
+            |mut request: Request, respond: HttpResponder| {
+                let respond_with = |respond: HttpResponder, body| {
+                    respond.send(Response::new(
+                        http::StatusCode::OK,
+                        http::HeaderMap::new(),
+                        body,
+                    ));
+                };
+                if request.uri.path() == "/events" {
+                    // Ignores the body and answers with an event stream that stays open.
+                    drop(request);
+                    let (reader, writer) = tokio::io::duplex(64);
+                    std::mem::forget(writer);
+                    let reader = tokio_util::compat::TokioAsyncReadCompatExt::compat(reader);
+                    respond_with(respond, Body::from_reader(reader));
+                } else {
+                    tokio::spawn(async move {
+                        request.body.collect().await.unwrap();
+                        respond_with(respond, Body::empty());
+                    });
+                }
+            },
+        ));
+        tokio::spawn(async move {
+            while let Some(Ok((request, respond))) = server.accept().await {
+                tokio::spawn(handle_stream(request, respond, shared.clone()));
+            }
+        });
+
+        // h2's default window, for each stream and for the connection.
+        const WINDOW: usize = 65_535;
+        let events = upload(client.clone(), "/events", WINDOW).await;
+        let _events = events.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            upload(client, "/upload", 1).await.await.unwrap();
+        })
+        .await
+        .expect("an unread request body held the connection's window");
     }
 
     #[cfg(feature = "quick-tunnel")]
