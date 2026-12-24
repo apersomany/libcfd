@@ -84,9 +84,11 @@ pub fn serialize_message(
     capnp::serialize::write_message_to_words(message)
 }
 
-/// Writes framed Cap'n Proto bytes (as produced by [`serialize_message`]) to the stream.
+/// Writes framed Cap'n Proto bytes (as produced by [`serialize_message`]) to
+/// the stream and flushes it, so a buffered stream sends the message at once.
 pub async fn write_raw<S: AsyncStream + Unpin>(stream: &mut S, bytes: &[u8]) -> Result<()> {
     write_all(stream, bytes).await?;
+    poll_fn(|context| Pin::new(&mut *stream).poll_flush(context)).await?;
     Ok(())
 }
 

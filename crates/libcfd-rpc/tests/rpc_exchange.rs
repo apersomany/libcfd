@@ -9,6 +9,8 @@ use libcfd_rpc::tunnel::{
     TunnelAuthentication, TunnelClient,
 };
 use libcfd_rpc::{RpcClient, RpcError};
+use tokio::io::AsyncReadExt as _;
+use tokio_util::compat::TokioAsyncReadCompatExt as _;
 
 mod common;
 use common::{
@@ -126,6 +128,23 @@ async fn tunnel_client_registers_with_mock_edge() {
     assert!(!decoded.options.replace_existing);
     assert_eq!(decoded.options.compression_quality, 0);
     assert_eq!(decoded.options.number_previous_attempts, 1);
+}
+
+#[tokio::test]
+async fn messages_leave_a_buffered_stream_at_once() {
+    let (client_half, mut server_half) = tokio::io::duplex(65536);
+    let mut stream = tokio::io::BufStream::new(client_half).compat();
+    libcfd_rpc::io::write_raw(&mut stream, b"message")
+        .await
+        .unwrap();
+
+    let mut received = [0u8; 7];
+    tokio::select! {
+        biased;
+        read = server_half.read_exact(&mut received) => { read.unwrap(); }
+        _ = std::future::ready(()) => panic!("the message stayed in the buffer"),
+    }
+    assert_eq!(&received, b"message");
 }
 
 #[tokio::test]
