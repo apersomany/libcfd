@@ -65,6 +65,12 @@ impl Origin {
     }
 
     /// Adds a raw TCP handler.
+    ///
+    /// The edge opens raw TCP streams for private network routes. A public
+    /// hostname with a `tcp://` service, which clients reach through
+    /// `cloudflared access tcp`, arrives at the WebSocket handler instead,
+    /// with the TCP bytes inside binary messages (see the `tcp_forward`
+    /// example).
     pub fn with_tcp<O>(mut self, tcp: O) -> Self
     where
         O: StreamOrigin<TcpResponder> + 'static,

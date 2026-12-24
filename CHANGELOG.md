@@ -51,6 +51,7 @@
 - libcfd-rpc flushes the stream after each message, so `RpcClient` and `serve_cloudflared` also work over streams that buffer writes. They used to wait forever for the answer to a message that was still in the buffer. libcfd's own transports do not buffer and were not affected.
 - libcfd-rpc: `LIBCFD_UPDATE_PREGENERATED=1 cargo build -p libcfd-rpc` refreshes the committed bindings after an ordinary build too. Cargo used to consider the build fresh and skip the script, so the command did nothing.
 - libcfd-rpc: `decode_connect_request_bytes` and `decode_connect_response_bytes` accept a slice that starts at any address. A message that was not 8-byte aligned, such as part of a larger buffer, used to fail with "Detected unaligned segment".
+- The `tcp_forward` example works for the `tcp://` routes it describes. The edge carries `cloudflared access tcp` connections as WebSockets, but the example only set a raw TCP handler, so every connection was refused with a 502. `Origin::with_tcp` now documents that raw TCP streams come from private network routes.
 
 ### Performance
 
