@@ -44,6 +44,16 @@ impl EdgeConnector {
         &self.options
     }
 
+    /// The configured edge region, or the `Endpoint` that named tunnel
+    /// credentials can carry, which acts as one.
+    fn region(&self, tunnel: &Tunnel) -> Option<String> {
+        self.options
+            .region
+            .clone()
+            .filter(|region| !region.is_empty())
+            .or_else(|| tunnel.region_override())
+    }
+
     /// Runs the tunnel until `shutdown` resolves or a permanent error occurs,
     /// reconnecting with exponential backoff on connection loss.
     ///
@@ -95,12 +105,7 @@ impl EdgeConnector {
                 quic_failures,
                 self.options.maximum_quic_failures,
             );
-            // Named tunnel credentials can carry an Endpoint that acts as the edge region.
-            let region = self
-                .options
-                .region
-                .clone()
-                .or_else(|| tunnel.region_override());
+            let region = self.region(&tunnel);
             let discovery = tokio::select! {
                 _ = &mut shutdown => return Ok(()),
                 result = discover_edges(
@@ -342,6 +347,27 @@ mod tests {
             ),
             "{result:?}"
         );
+    }
+
+    #[cfg(feature = "named-tunnel")]
+    #[test]
+    fn empty_region_option_keeps_the_credentials_endpoint() {
+        let tunnel = Tunnel::named(crate::tunnel::NamedTunnel {
+            account_tag: "tag".into(),
+            tunnel_secret: b"secret".to_vec(),
+            tunnel_identifier: "550e8400-e29b-41d4-a716-446655440000".into(),
+            endpoint: Some("us".into()),
+        });
+        let region = |region: Option<&str>| {
+            EdgeConnector::new(EdgeOptions {
+                region: region.map(str::to_string),
+                ..EdgeOptions::default()
+            })
+            .region(&tunnel)
+        };
+        assert_eq!(region(None).as_deref(), Some("us"));
+        assert_eq!(region(Some("")).as_deref(), Some("us"));
+        assert_eq!(region(Some("eu")).as_deref(), Some("eu"));
     }
 
     #[cfg(quic_any)]
