@@ -9,9 +9,16 @@ where
     D: Deserializer<'de>,
 {
     let encoded = String::deserialize(deserializer)?;
-    base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(serde::de::Error::custom)
+    decode(&encoded).map_err(serde::de::Error::custom)
+}
+
+/// Decodes standard base64 and skips line breaks, as Go's decoder does.
+pub(crate) fn decode(encoded: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    let encoded: Vec<u8> = encoded
+        .bytes()
+        .filter(|byte| !matches!(byte, b'\r' | b'\n'))
+        .collect();
+    base64::engine::general_purpose::STANDARD.decode(encoded)
 }
 
 pub fn serialize<S>(secret: &[u8], serializer: S) -> Result<S::Ok, S::Error>
