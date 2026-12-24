@@ -693,6 +693,48 @@ async fn quiche_http_stream_ends_when_edge_stops_an_idle_response_body() {
 }
 
 #[tokio::test]
+async fn quiche_stream_stopped_after_its_response_finished_is_released() {
+    use futures_util::io::AsyncWriteExt;
+    let (connection, mut server, peer_socket) = driven_pair().await;
+    server.stream_send(1, b"request", true).unwrap();
+    let mut stream = accept_and_read(&connection, &mut server, &peer_socket).await;
+    let mut request = [0u8; 16];
+    while futures_util::io::AsyncReadExt::read(&mut stream, &mut request)
+        .await
+        .unwrap()
+        > 0
+    {}
+    // The whole response is queued, but the visitor leaves after its first packet.
+    stream.write_all(&[7u8; 8 * 1024]).await.unwrap();
+    stream.finish();
+    drop(stream);
+    let mut packet = [0u8; 65535];
+    let to = peer_socket.local_addr().unwrap();
+    while !server.stream_readable(1) {
+        let (length, from) = peer_socket.recv_from(&mut packet).await.unwrap();
+        let _ = server.recv(&mut packet[..length], quiche::RecvInfo { from, to });
+    }
+    server
+        .stream_shutdown(1, quiche::Shutdown::Read, 0)
+        .unwrap();
+    for _ in 0..20 {
+        exchange(&mut server, &peer_socket).await;
+    }
+
+    // quiche returns the edge's stream credit only for streams it released.
+    let state = connection
+        .inner
+        .lock()
+        .unwrap()
+        .connection
+        .stream_capacity(1);
+    assert!(
+        matches!(state, Err(quiche::Error::InvalidStreamState(1))),
+        "the stopped stream is still held: {state:?}"
+    );
+}
+
+#[tokio::test]
 async fn quiche_sends_the_first_handshake_packet() {
     let edge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let connect = QuicConnection::connect(edge.local_addr().unwrap(), true, None, None);

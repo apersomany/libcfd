@@ -71,6 +71,7 @@ Each of these let a visitor of a tunnel hold up or end its connections (denial o
 
 - QUIC: each connection accepts up to 16,384 concurrent request streams from the edge, up from 256 (cloudflared allows far more). WebSocket, TCP and other long-lived requests each hold a stream while they stay open, and once the limit was reached the connection took no new requests.
 - QUIC stops streaming a response when the edge stops its stream, for example because the visitor closed the page, as cloudflared does. A response whose body was waiting for data, such as an idle event stream or a long poll, used to keep its task, the origin body and one of the connection's incoming-stream slots until the origin sent more data, possibly forever.
+- quiche: a stream the edge stops after libcfd has queued the end of its response, for example because the visitor closed the page during a download, is released. quiche keeps a stopped stream until the stop is reported, and nothing asked for it once the response was finished, so each one held one of the connection's 256 incoming-stream slots until the connection ended.
 
 ### Performance
 

@@ -512,6 +512,11 @@ pub(crate) async fn drive(
             for identifier in guard.connection.writable() {
                 if let Some(waker) = guard.write_wakers.remove(&identifier) {
                     wake_write.push(waker);
+                } else if !guard.accepted.contains(&identifier) {
+                    // quiche keeps a stream the edge stopped until the stop
+                    // is reported. No handle is left to write to this one, so
+                    // read the stop here and let quiche release the stream.
+                    let _ = guard.connection.stream_capacity(identifier);
                 }
             }
             // quiche's writable() can miss writers blocked on connection-level flow
