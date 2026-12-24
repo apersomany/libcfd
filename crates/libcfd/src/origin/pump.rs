@@ -49,7 +49,13 @@ where
             Ok(0) => break,
             Ok(bytes_read) => {
                 let data = buffer.filled(bytes_read);
-                if let Err(error) = destination.write_all(data).await {
+                // Flush each piece: a buffered destination, such as a TLS
+                // stream whose socket is full, may hold it back otherwise.
+                let written = async {
+                    destination.write_all(data).await?;
+                    destination.flush().await
+                };
+                if let Err(error) = written.await {
                     tracing::debug!(?direction, "pump write failed: {error}");
                     break;
                 }
@@ -163,6 +169,36 @@ mod tests {
         .expect("pump stalled");
         assert_eq!(received, banner);
         assert_eq!(received_request, banner);
+    }
+
+    /// Buffered writers (a `BufWriter`, or a TLS stream whose socket is full)
+    /// hold bytes back until they are flushed.
+    #[tokio::test]
+    async fn bytes_reach_an_origin_behind_a_buffered_writer() {
+        let (mut edge_peer, edge_side) = tokio::io::duplex(64);
+        let (origin_side, mut origin_application) = tokio::io::duplex(64);
+        let (origin_read, origin_write) = tokio::io::split(origin_side);
+        let origin = Stream::new(
+            origin_read.compat(),
+            tokio::io::BufWriter::new(origin_write).compat_write(),
+        );
+        let (edge_side_read, edge_side_write) = tokio::io::split(edge_side);
+        let _pumping = tokio::spawn(pump(
+            origin,
+            edge_side_read.compat(),
+            edge_side_write.compat_write(),
+        ));
+
+        edge_peer.write_all(b"ping").await.unwrap();
+        let mut received = [0u8; 4];
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            origin_application.read_exact(&mut received),
+        )
+        .await
+        .expect("the origin never received the bytes")
+        .unwrap();
+        assert_eq!(&received, b"ping");
     }
 
     /// A read half whose stream was reset, as when the edge or the origin
