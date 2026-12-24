@@ -77,26 +77,7 @@ impl QuicConnection {
         socket.connect(peer).await?;
         let local = socket.local_addr()?;
 
-        let mut configuration = tls::client_configuration(load_system_roots, ca_certificate_pem)?;
-        configuration
-            .set_application_protos(&[EDGE_ALPN])
-            .map_err(|error| Error::quic(error.to_string()))?;
-        configuration.set_max_idle_timeout(
-            u64::try_from(MAXIMUM_IDLE_TIMEOUT.as_millis()).expect("idle timeout fits"),
-        );
-        configuration.set_max_recv_udp_payload_size(usize::from(MAXIMUM_DATAGRAM_SIZE));
-        configuration.set_max_send_udp_payload_size(usize::from(MAXIMUM_DATAGRAM_SIZE));
-        configuration.set_initial_max_data(CONNECTION_RECEIVE_WINDOW);
-        configuration.set_initial_max_stream_data_bidi_local(STREAM_RECEIVE_WINDOW);
-        configuration.set_initial_max_stream_data_bidi_remote(STREAM_RECEIVE_WINDOW);
-        configuration.set_initial_max_stream_data_uni(STREAM_RECEIVE_WINDOW);
-        // quiche grows the windows as they fill; cap them where cloudflared does.
-        configuration.set_max_stream_window(MAXIMUM_STREAM_RECEIVE_WINDOW);
-        configuration.set_max_connection_window(MAXIMUM_CONNECTION_RECEIVE_WINDOW);
-        configuration.set_initial_max_streams_bidi(MAXIMUM_INCOMING_STREAMS);
-        configuration.set_initial_max_streams_uni(MAXIMUM_INCOMING_STREAMS);
-        configuration.set_disable_active_migration(true);
-
+        let mut configuration = client_configuration(load_system_roots, ca_certificate_pem)?;
         let mut source_connection_id = [0u8; quiche::MAX_CONN_ID_LEN];
         boring::rand::rand_bytes(&mut source_connection_id)
             .map_err(|error| Error::tls(error.to_string()))?;
@@ -241,6 +222,37 @@ impl QuicConnection {
         let current = *self.sequence_tx.borrow();
         let _ = self.sequence_tx.send(current.wrapping_add(1));
     }
+}
+
+/// The TLS and transport settings of an edge connection.
+fn client_configuration(
+    load_system_roots: bool,
+    ca_certificate_pem: Option<&[u8]>,
+) -> Result<quiche::Config> {
+    let mut configuration = tls::client_configuration(load_system_roots, ca_certificate_pem)?;
+    configuration
+        .set_application_protos(&[EDGE_ALPN])
+        .map_err(|error| Error::quic(error.to_string()))?;
+    configuration.set_max_idle_timeout(
+        u64::try_from(MAXIMUM_IDLE_TIMEOUT.as_millis()).expect("idle timeout fits"),
+    );
+    configuration.set_max_recv_udp_payload_size(usize::from(MAXIMUM_DATAGRAM_SIZE));
+    configuration.set_max_send_udp_payload_size(usize::from(MAXIMUM_DATAGRAM_SIZE));
+    // Start at 1200 bytes and probe up to the size above. quiche never goes
+    // back to smaller packets, so on a path that drops larger ones (a VPN
+    // with a 1280-byte MTU) every full packet would otherwise be lost.
+    configuration.discover_pmtu(true);
+    configuration.set_initial_max_data(CONNECTION_RECEIVE_WINDOW);
+    configuration.set_initial_max_stream_data_bidi_local(STREAM_RECEIVE_WINDOW);
+    configuration.set_initial_max_stream_data_bidi_remote(STREAM_RECEIVE_WINDOW);
+    configuration.set_initial_max_stream_data_uni(STREAM_RECEIVE_WINDOW);
+    // quiche grows the windows as they fill; cap them where cloudflared does.
+    configuration.set_max_stream_window(MAXIMUM_STREAM_RECEIVE_WINDOW);
+    configuration.set_max_connection_window(MAXIMUM_CONNECTION_RECEIVE_WINDOW);
+    configuration.set_initial_max_streams_bidi(MAXIMUM_INCOMING_STREAMS);
+    configuration.set_initial_max_streams_uni(MAXIMUM_INCOMING_STREAMS);
+    configuration.set_disable_active_migration(true);
+    Ok(configuration)
 }
 
 const WRITER_RETRY_INTERVAL: Duration = Duration::from_millis(50);

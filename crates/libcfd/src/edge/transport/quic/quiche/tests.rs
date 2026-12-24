@@ -40,7 +40,6 @@ fn handshake_in_memory(
     local: SocketAddr,
     peer: SocketAddr,
 ) -> (quiche::Connection, quiche::Connection) {
-    let mut server_configuration = self_signed_server_config();
     let mut client_configuration = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
     // Ephemeral self-signed peer exists only inside this test.
     client_configuration.verify_peer(false);
@@ -51,7 +50,15 @@ fn handshake_in_memory(
     client_configuration.set_initial_max_data(CONNECTION_RECEIVE_WINDOW);
     client_configuration.set_initial_max_stream_data_bidi_remote(STREAM_RECEIVE_WINDOW);
     client_configuration.set_initial_max_streams_bidi(MAXIMUM_INCOMING_STREAMS);
+    handshake_with(client_configuration, local, peer)
+}
 
+fn handshake_with(
+    mut client_configuration: quiche::Config,
+    local: SocketAddr,
+    peer: SocketAddr,
+) -> (quiche::Connection, quiche::Connection) {
+    let mut server_configuration = self_signed_server_config();
     let mut client = quiche::connect(
         Some("localhost"),
         &quiche::ConnectionId::from_ref(&[1; 16]),
@@ -456,17 +463,45 @@ fn fin_queued_after_all_data_was_acknowledged_reaches_the_peer() {
     assert!(finished, "the edge never saw the response end");
 }
 
-#[tokio::test]
-async fn quiche_sends_the_first_handshake_packet() {
-    let edge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let connect = QuicConnection::connect(edge.local_addr().unwrap(), true, None, None);
-    let mut packet = [0; 2048];
-    tokio::select! {
-        result = connect => panic!("handshake ended without a peer response: {:?}", result.err()),
-        received = tokio::time::timeout(Duration::from_secs(2), edge.recv_from(&mut packet)) => {
-            let (length, _) = received.expect("edge should receive the initial flight").unwrap();
-            assert!(length >= 1200);
+#[test]
+fn response_crosses_a_path_with_a_1280_byte_mtu() {
+    /// The largest UDP payload over IPv4 on such a path, as with many VPNs.
+    const PATH_PAYLOAD: usize = 1252;
+    const RESPONSE: usize = 8 * 1024;
+    let local: SocketAddr = "127.0.0.1:4001".parse().unwrap();
+    let peer: SocketAddr = "127.0.0.1:4002".parse().unwrap();
+    let mut configuration = client_configuration(true, None).unwrap();
+    // Ephemeral self-signed peer exists only inside this test.
+    configuration.verify_peer(false);
+    let (mut client, mut server) = handshake_with(configuration, local, peer);
+    server.stream_send(1, b"request", true).unwrap();
+    deliver(&mut server, &mut client, peer);
+    client.stream_send(1, &[7u8; RESPONSE], true).unwrap();
+
+    let mut packet = [0u8; 65535];
+    let mut received = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while received < RESPONSE {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "only {received} of {RESPONSE} bytes reached the edge"
+        );
+        while let Ok((length, send_information)) = client.send(&mut packet) {
+            if length <= PATH_PAYLOAD {
+                let information = quiche::RecvInfo {
+                    from: local,
+                    to: send_information.to,
+                };
+                let _ = server.recv(&mut packet[..length], information);
+            }
         }
+        while let Ok((length, _)) = server.stream_recv(1, &mut packet) {
+            received += length;
+        }
+        deliver(&mut server, &mut client, peer);
+        std::thread::sleep(Duration::from_millis(5));
+        client.on_timeout();
+        server.on_timeout();
     }
 }
 
@@ -499,4 +534,18 @@ async fn packets_after_a_failed_send_still_go_out() {
         received.extend_from_slice(&packet[..length]);
     }
     assert!(received.ends_with(&[1, 2]), "{received:?}");
+}
+
+#[tokio::test]
+async fn quiche_sends_the_first_handshake_packet() {
+    let edge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let connect = QuicConnection::connect(edge.local_addr().unwrap(), true, None, None);
+    let mut packet = [0; 2048];
+    tokio::select! {
+        result = connect => panic!("handshake ended without a peer response: {:?}", result.err()),
+        received = tokio::time::timeout(Duration::from_secs(2), edge.recv_from(&mut packet)) => {
+            let (length, _) = received.expect("edge should receive the initial flight").unwrap();
+            assert!(length >= 1200);
+        }
+    }
 }

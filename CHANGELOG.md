@@ -37,6 +37,7 @@
 - An HTTP/2 request whose `Cf-Cloudflared-Proxy-Src` header is empty is handled as an HTTP request, as in cloudflared. It used to be handed to the TCP handler.
 - Require quiche 0.30.2 to prevent a response's FIN from being dropped when the edge acknowledges the final data before libcfd finishes the stream ([cloudflare/quiche#2525](https://github.com/cloudflare/quiche/issues/2525), [cloudflare/quiche#2804](https://github.com/cloudflare/quiche/pull/2804)).
 - quiche: the connection driver no longer misses wake-ups. A stream read, write or finish that happened while the driver was busy used to wait for the driver's next 50 ms poll before its packets left, adding up to 50 ms to responses and slowing transfers.
+- quiche: tunnels work on network paths that only carry smaller packets, such as many VPNs with a 1280-byte MTU. libcfd used to send 1350-byte packets from the start and quiche never goes back to smaller ones, so on a path that silently drops them small requests worked but any larger response hung. It now starts at 1200 bytes and probes for the largest size that fits; quinn already recovered by itself.
 
 ### Performance
 
