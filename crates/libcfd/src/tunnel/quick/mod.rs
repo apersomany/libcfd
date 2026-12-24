@@ -213,6 +213,7 @@ pub(crate) fn parse_response(body: &[u8]) -> Result<QuickTunnel> {
             "response result is missing id or hostname",
         ));
     }
+    parse_tunnel_identifier(&result.identifier)?;
     let bare_hostname = result
         .hostname
         .strip_prefix("https://")
@@ -281,6 +282,13 @@ mod tests {
             br#"{"success":true,"result":{"name":"","account_tag":"a","secret":"c2VjcmV0"}}"#;
         let error = parse_response(body).unwrap_err();
         assert!(error.to_string().contains("id or hostname"), "{error}");
+    }
+
+    #[test]
+    fn quick_response_rejects_an_id_that_is_not_a_uuid() {
+        let body = br#"{"success":true,"result":{"id":"tunnel-1","name":"","hostname":"random.trycloudflare.com","account_tag":"abc123","secret":"c2VjcmV0"}}"#;
+        let error = parse_response(body).unwrap_err();
+        assert!(error.to_string().contains("invalid tunnel id"), "{error}");
     }
 
     #[test]

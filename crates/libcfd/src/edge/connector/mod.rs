@@ -77,6 +77,8 @@ impl EdgeConnector {
             .into());
         }
 
+        // An id that is not a UUID can never register, so fail before connecting.
+        tunnel.tunnel_identifier_bytes()?;
         let shutdown_flag = Arc::new(Event::new());
         tokio::pin!(shutdown);
         let tunnel = Arc::new(tunnel);
@@ -303,6 +305,43 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         seen[0]
+    }
+
+    /// A tunnel id that is not a UUID can never register, so the run must end
+    /// with an error instead of reconnecting forever.
+    #[tokio::test]
+    async fn run_fails_on_an_invalid_tunnel_identifier() {
+        #[cfg(feature = "quick-tunnel")]
+        let tunnel = {
+            let mut tunnel = crate::tunnel::sample_quick_tunnel();
+            tunnel.tunnel_identifier = "not-a-uuid".into();
+            Tunnel::quick(tunnel)
+        };
+        #[cfg(not(feature = "quick-tunnel"))]
+        let tunnel = Tunnel::named(crate::tunnel::NamedTunnel {
+            account_tag: "tag".into(),
+            tunnel_secret: b"secret".to_vec(),
+            tunnel_identifier: "not-a-uuid".into(),
+            endpoint: None,
+        });
+        let origin = Origin::http(|_: crate::Request, _: crate::HttpResponder| {});
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            EdgeConnector::new(EdgeOptions::default()).run(tunnel, origin, std::future::pending()),
+        )
+        .await
+        .expect("the run kept retrying");
+
+        assert!(
+            matches!(
+                result,
+                Err(Error::Tunnel(
+                    crate::tunnel::Error::InvalidTunnelIdentifier(_)
+                ))
+            ),
+            "{result:?}"
+        );
     }
 
     #[cfg(quic_any)]

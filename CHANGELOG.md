@@ -42,6 +42,7 @@
 - quiche: when the edge closes a connection, libcfd ends its requests and reconnects at once, as with quinn and cloudflared. It used to wait until quiche had finished draining, three probe timeouts later: about half a second at a 100 ms round trip, during which the tunnel had one connection fewer.
 - quiche: the reason a connection closed is readable. The edge's own reason used to be printed as a list of byte values, and a connection libcfd gave up on itself, for example because the edge's certificate was not trusted, only said "connection closed"; it now names the TLS alert.
 - Edge discovery asks for the SRV record cloudflared uses, `_v2-origintunneld._tcp.argotunnel.com`. It used to leave out the underscores and ask for a name that does not exist, so every lookup fell back to the default edge hostnames, and `region` and the `Endpoint` of named tunnel credentials never had any effect.
+- A tunnel whose id is not a UUID fails at once with `InvalidTunnelIdentifier`: `EdgeConnector::run` checks it before connecting, and `create_quick_tunnel` rejects a response that carries one, as cloudflared does. The run used to connect to the edge, fail and reconnect forever without returning the error.
 
 ### Performance
 
