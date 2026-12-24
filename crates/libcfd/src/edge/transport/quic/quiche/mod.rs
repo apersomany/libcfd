@@ -255,6 +255,33 @@ fn client_configuration(
     Ok(configuration)
 }
 
+/// Why a connection closed, for errors and logs.
+fn describe_close(connection: &quiche::Connection) -> String {
+    let describe = |error: &quiche::ConnectionError| {
+        let reason = String::from_utf8_lossy(&error.reason);
+        // A QUIC error code of 0x100 to 0x1ff is a TLS alert.
+        let code = match error.error_code.checked_sub(0x100) {
+            Some(alert @ 0..=0xff) if !error.is_app => format!("TLS alert {alert}"),
+            _ => format!("code {}", error.error_code),
+        };
+        if reason.is_empty() {
+            code
+        } else {
+            format!("{} ({code})", reason.escape_debug())
+        }
+    };
+    if let Some(error) = connection.peer_error() {
+        return format!("closed by the edge: {}", describe(error));
+    }
+    if connection.is_timed_out() {
+        return "idle timeout".into();
+    }
+    match connection.local_error() {
+        Some(error) if !error.is_app => format!("closed by libcfd: {}", describe(error)),
+        _ => "connection closed".into(),
+    }
+}
+
 const WRITER_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// Packets the driver takes from quiche per lock of the connection.
 const SEND_BATCH: usize = 16;
@@ -469,19 +496,7 @@ pub(crate) async fn drive(
             if closed {
                 guard.closed = true;
                 guard.timed_out = guard.connection.is_timed_out();
-                guard.close_reason = Some(
-                    guard
-                        .connection
-                        .peer_error()
-                        .map(|error| format!("{error:?}"))
-                        .unwrap_or_else(|| {
-                            if guard.timed_out {
-                                "idle timeout".into()
-                            } else {
-                                "connection closed".into()
-                            }
-                        }),
-                );
+                guard.close_reason = Some(describe_close(&guard.connection));
                 wake_read.extend(guard.read_wakers.drain().map(|(_, waker)| waker));
                 wake_write.extend(guard.write_wakers.drain().map(|(_, waker)| waker));
             }

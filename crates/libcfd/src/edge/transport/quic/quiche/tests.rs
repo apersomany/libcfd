@@ -557,6 +557,10 @@ async fn quiche_edge_close_ends_the_connection_at_once() {
         matches!(accepted, Ok(Ok(None))),
         "the connection stayed open after the edge closed it"
     );
+    assert_eq!(
+        connection.close_reason().as_deref(),
+        Some("closed by the edge: edge restarting (code 7)")
+    );
 }
 
 /// A failed send must not take the packets after it along.
