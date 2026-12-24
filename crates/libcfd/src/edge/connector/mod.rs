@@ -6,15 +6,16 @@ mod options;
 mod runtime;
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::edge::Error as EdgeError;
-use crate::edge::discover_edges;
 use crate::edge::event::Event;
 #[cfg(feature = "h2-edge")]
 use crate::edge::transport::h2::H2EdgeConnection;
 #[cfg(quic_any)]
 use crate::edge::transport::quic::QuicConnection;
+use crate::edge::{EdgeAddress, discover_edges};
 use crate::error::{Error, Result};
 use crate::origin::Origin;
 use crate::socket::ConfigureSocket;
@@ -89,6 +90,43 @@ impl EdgeConnector {
 
         // An id that is not a UUID can never register, so fail before connecting.
         tunnel.tunnel_identifier_bytes()?;
+        let region = self.region(&tunnel);
+        let discover = || {
+            discover_edges(
+                &self.options.edge_addresses,
+                region.as_deref(),
+                self.options.edge_ip_version.as_deref(),
+                self.options.configure_socket.as_ref(),
+            )
+        };
+        let connect = |transport, address| {
+            build_connection(
+                transport,
+                address,
+                self.options.load_system_roots,
+                self.options.ca_certificate_pem.as_deref(),
+                self.options.configure_socket.as_ref(),
+                self.options.connect_timeout,
+            )
+        };
+        self.run_on(discover, connect, tunnel, origin, shutdown)
+            .await
+    }
+
+    /// Runs the tunnel over `connect` on the edge addresses `discover`
+    /// returns, asking for them again each time all of them have failed.
+    async fn run_on<D, C>(
+        &self,
+        discover: impl Fn() -> D,
+        connect: impl Fn(Transport, SocketAddr) -> C,
+        tunnel: Tunnel,
+        origin: Origin,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<()>
+    where
+        D: Future<Output = Result<Vec<EdgeAddress>>>,
+        C: Future<Output = Result<Box<dyn EdgeConnection>>>,
+    {
         let shutdown_flag = Arc::new(Event::new());
         tokio::pin!(shutdown);
         let tunnel = Arc::new(tunnel);
@@ -105,15 +143,9 @@ impl EdgeConnector {
                 quic_failures,
                 self.options.maximum_quic_failures,
             );
-            let region = self.region(&tunnel);
             let discovery = tokio::select! {
                 _ = &mut shutdown => return Ok(()),
-                result = discover_edges(
-                    &self.options.edge_addresses,
-                    region.as_deref(),
-                    self.options.edge_ip_version.as_deref(),
-                    self.options.configure_socket.as_ref(),
-                ) => result,
+                result = discover() => result,
             };
             let edges = match discovery {
                 Ok(edges) => edges,
@@ -132,18 +164,12 @@ impl EdgeConnector {
                     continue;
                 }
             };
-            for edge in &edges {
+            for (index, edge) in edges.iter().enumerate() {
                 let established = tokio::select! {
                     _ = &mut shutdown => return Ok(()),
-                    result = build_connection(
-                        transport,
-                        edge.address,
-                        self.options.load_system_roots,
-                        self.options.ca_certificate_pem.as_deref(),
-                        self.options.configure_socket.as_ref(),
-                        self.options.connect_timeout,
-                    ) => result,
+                    result = connect(transport, edge.address) => result,
                 };
+                let edge_answered = established.is_ok();
                 let attempt_result = match established {
                     Ok(connection) => {
                         let run = connection.run(EdgeRunParameters {
@@ -178,11 +204,12 @@ impl EdgeConnector {
                 } = attempt_result;
                 #[cfg(not(quic_any))]
                 let _ = quic_timed_out;
+                let mut duplicate = false;
                 match result {
                     Ok(()) => return Ok(()),
                     Err(Error::Edge(EdgeError::DuplicateConnection(_))) => {
                         tracing::warn!(address = %edge.address, "duplicate connection, trying next edge");
-                        continue;
+                        duplicate = true;
                     }
                     Err(error) if error.is_permanent() => return Err(error),
                     Err(error) => {
@@ -197,7 +224,7 @@ impl EdgeConnector {
                     tracing::debug!("reconnect backoff reset after a healthy connection period");
                 }
                 #[cfg(quic_any)]
-                if transport == Transport::Quic {
+                if transport == Transport::Quic && !duplicate {
                     quic_failures = if healthy {
                         0
                     } else if quic_timed_out {
@@ -217,6 +244,23 @@ impl EdgeConnector {
                         break;
                     }
                 }
+                #[cfg(not(quic_any))]
+                let _ = duplicate;
+                // An address that cannot be reached is skipped at once. An edge that answers and
+                // then fails the connection would do so on every address, so wait in between.
+                if edge_answered && !healthy && index + 1 < edges.len() {
+                    attempt = attempt.saturating_add(1);
+                    let delay = retry_delay(attempt, self.options.backoff);
+                    tracing::debug!(
+                        attempt,
+                        ?delay,
+                        "trying the next edge address after a delay"
+                    );
+                    tokio::select! {
+                        _ = &mut shutdown => return Ok(()),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
             }
             attempt = attempt.saturating_add(1);
             let delay = retry_delay(attempt, self.options.backoff);
@@ -233,7 +277,7 @@ impl EdgeConnector {
 /// [`EdgeConnection`] abstraction.
 async fn build_connection(
     transport: Transport,
-    edge: std::net::SocketAddr,
+    edge: SocketAddr,
     load_system_roots: bool,
     ca_certificate_pem: Option<&[u8]>,
     configure_socket: Option<&ConfigureSocket>,
@@ -386,5 +430,67 @@ mod tests {
             socket_seen_by_callback(Transport::H2).await,
             (SocketKind::Tcp, SocketPurpose::Edge)
         );
+    }
+
+    /// An edge connection that is established and then fails at once.
+    #[cfg(feature = "quick-tunnel")]
+    struct FailingConnection;
+
+    #[cfg(feature = "quick-tunnel")]
+    impl EdgeConnection for FailingConnection {
+        fn run(
+            self: Box<Self>,
+            _parameters: EdgeRunParameters,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ServeAttempt> + Send + 'static>> {
+            let error = Error::registration(libcfd_rpc::tunnel::RegistrationFailure::Retryable {
+                cause: "busy".into(),
+                retry_after: 0,
+            });
+            Box::pin(std::future::ready(ServeAttempt::failed(error)))
+        }
+    }
+
+    /// The edge addresses tried before the first reconnect delay.
+    #[cfg(feature = "quick-tunnel")]
+    async fn addresses_tried_at_once(edge_answers: bool) -> usize {
+        let addresses: Vec<_> = (1..=5)
+            .map(|port| EdgeAddress {
+                address: ([127, 0, 0, 1], port).into(),
+            })
+            .collect();
+        let tried = Arc::new(Mutex::new(0));
+        let connector = EdgeConnector::new(EdgeOptions {
+            // Long enough that no random delay ends within this test.
+            backoff: Duration::from_secs(1_000_000),
+            ..EdgeOptions::default()
+        });
+        let running = connector.run_on(
+            || std::future::ready(Ok(addresses.clone())),
+            |_, _| {
+                *tried.lock().unwrap() += 1;
+                std::future::ready(if edge_answers {
+                    Ok(Box::new(FailingConnection) as Box<dyn EdgeConnection>)
+                } else {
+                    Err(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable).into())
+                })
+            },
+            Tunnel::quick(crate::tunnel::sample_quick_tunnel()),
+            Origin::http(|_: crate::origin::Request, _: crate::origin::HttpResponder| {}),
+            tokio::time::sleep(Duration::from_millis(100)),
+        );
+        running.await.unwrap();
+        *tried.lock().unwrap()
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn edge_that_rejects_registration_is_retried_after_a_delay() {
+        assert_eq!(addresses_tried_at_once(true).await, 1);
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn unreachable_edge_addresses_are_skipped_without_a_delay() {
+        assert_eq!(addresses_tried_at_once(false).await, 5);
     }
 }

@@ -15,7 +15,7 @@ pub use error::Error;
 pub(crate) mod event;
 pub(crate) mod transport;
 
-pub(crate) use discovery::discover_edges;
+pub(crate) use discovery::{EdgeAddress, discover_edges};
 
 pub use configuration::RemoteConfiguration;
 pub use connector::{EdgeConnector, EdgeOptions, Transport, default_configuration_json};
