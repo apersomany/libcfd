@@ -187,6 +187,14 @@ where
                 break Err(Error::h2("registration timed out"));
             }
             _ = shared.shutdown.notified(), if !unregistering => {
+                if !shared.registered.is_fired() {
+                    // There is nothing to unregister, and the edge may never answer the registration.
+                    if let Some(mut task) = control_task.take() {
+                        task.abort();
+                        let _ = (&mut task).await;
+                    }
+                    break Ok(());
+                }
                 // The edge routes requests here until it processes unregister, so keep accepting until it answers.
                 unregistering = true;
                 shared.control_shutdown.fire();
@@ -207,7 +215,12 @@ where
     };
     shared.control_shutdown.fire();
     if shared.shutdown.is_fired() {
-        connection.graceful_shutdown();
+        if shared.registered.is_fired() || !stream_tasks.is_empty() {
+            connection.graceful_shutdown();
+        } else {
+            // Nothing is in flight, so do not wait for an edge that may not answer.
+            connection.abrupt_shutdown(h2::Reason::NO_ERROR);
+        }
         let drain = async {
             while stream_tasks.join_next().await.is_some() {}
             if !control_joined && let Some(task) = control_task.as_mut() {
@@ -368,6 +381,29 @@ mod tests {
             assert_eq!(body.expect("response was cut off"), b"in-flight");
             serving.await.unwrap().unwrap();
         }
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn shutdown_during_registration_does_not_wait_for_the_edge() {
+        let (server, mut client) = test_support::pair().await;
+        let shared = test_support::shared(Origin::http(
+            |_: crate::origin::Request, _: crate::origin::HttpResponder| {},
+        ));
+        let serving = tokio::spawn(serve_connection(server, shared.clone()));
+        // The edge opens the control stream but never answers the registration.
+        let request = http::Request::get("http://localhost/")
+            .header(INTERNAL_UPGRADE_HEADER, CONTROL_STREAM_UPGRADE)
+            .body(())
+            .unwrap();
+        let (response, _send) = client.send_request(request, false).unwrap();
+        let _body = response.await.unwrap().into_body();
+        shared.shutdown.fire();
+        tokio::time::timeout(Duration::from_secs(2), serving)
+            .await
+            .expect("shutdown waited for a registration the edge never answered")
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
