@@ -48,12 +48,15 @@ async fn handle_h2_http(
     let mut headers = parts.headers;
     headers.remove(INTERNAL_UPGRADE_HEADER);
     insert_host_header(&mut headers, &parts.uri);
+    let method = parts.method.clone();
     let (reader, unread_body) = ReceiveStreamReader::with_unread_return(body);
     let request = Request::new(parts.method, parts.uri, headers, Body::from_reader(reader));
     let (responder, receiver) = HttpResponder::channel();
     shared.origin.http.handle(request, responder);
     match wait_outcome(receiver).await {
-        Ok(response) => write_h2_response(respond, response).await?,
+        Ok(response) => {
+            write_h2_response(respond, response.without_forbidden_body(&method)).await?
+        }
         Err(message) => write_h2_error(respond, &message)?,
     }
     drain_unread_body(unread_body).await;
@@ -496,6 +499,39 @@ mod tests {
         let body = test_support::read_body(response.into_body()).await.unwrap();
         driver.abort();
         assert!(body.is_empty(), "the handler's message reached the visitor");
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn head_response_is_sent_without_its_body() {
+        use super::super::test_support;
+
+        let (mut server, mut client) = test_support::pair().await;
+        let shared = test_support::shared(crate::origin::Origin::http(
+            |_: Request, respond: HttpResponder| {
+                let mut headers = http::HeaderMap::new();
+                headers.insert(http::header::CONTENT_LENGTH, 5.into());
+                respond.send(Response::new(
+                    http::StatusCode::OK,
+                    headers,
+                    Body::from_bytes(b"hello".to_vec()),
+                ));
+            },
+        ));
+        let request = http::Request::head("http://app.example.com/")
+            .body(())
+            .unwrap();
+        let (response, _send) = client.send_request(request, true).unwrap();
+        let (request, respond) = server.accept().await.unwrap().unwrap();
+        handle_stream(request, respond, shared).await.unwrap();
+        let driver = tokio::spawn(async move {
+            std::future::poll_fn(|context| server.poll_closed(context)).await
+        });
+        let response = response.await.unwrap();
+        assert_eq!(response.headers()[http::header::CONTENT_LENGTH], "5");
+        let body = test_support::read_body(response.into_body()).await;
+        driver.abort();
+        assert!(body.expect("the edge rejected the response").is_empty());
     }
 
     #[test]

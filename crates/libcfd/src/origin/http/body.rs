@@ -68,6 +68,20 @@ impl Response {
             body,
         }
     }
+
+    /// Drops the body where HTTP allows none: in every response to `HEAD`, and
+    /// in 204 and 304 responses. HTTP servers do this for their handlers, so
+    /// handlers written for one leave it to the transport.
+    #[cfg(edge_connection)]
+    pub(crate) fn without_forbidden_body(mut self, method: &http::Method) -> Self {
+        if *method == http::Method::HEAD
+            || self.status == http::StatusCode::NO_CONTENT
+            || self.status == http::StatusCode::NOT_MODIFIED
+        {
+            self.body = Body::empty();
+        }
+        self
+    }
 }
 
 /// Streaming byte body backed by owned bytes or an on-demand reader.
@@ -184,6 +198,23 @@ mod tests {
                 .take_bytes()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn only_responses_that_may_have_a_body_keep_it() {
+        use http::{HeaderMap, Method, StatusCode};
+        let kept = |method: Method, status: StatusCode| {
+            Response::new(status, HeaderMap::new(), Body::from_bytes(vec![0; 5]))
+                .without_forbidden_body(&method)
+                .body
+                .size_hint()
+                == Some(5)
+        };
+        assert!(kept(Method::GET, StatusCode::OK));
+        assert!(kept(Method::POST, StatusCode::NOT_FOUND));
+        assert!(!kept(Method::HEAD, StatusCode::OK));
+        assert!(!kept(Method::GET, StatusCode::NO_CONTENT));
+        assert!(!kept(Method::GET, StatusCode::NOT_MODIFIED));
     }
 
     #[test]

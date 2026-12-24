@@ -132,10 +132,11 @@ async fn handle_quic_http(
 ) -> Result<()> {
     let request = build_request(&connect, Body::from_reader(stream.clone()))?;
 
+    let method = request.method.clone();
     let (responder, receiver) = HttpResponder::channel();
     origin.http.handle(request, responder);
     let response = match wait_outcome(receiver).await {
-        Ok(response) => response,
+        Ok(response) => response.without_forbidden_body(&method),
         Err(message) => return write_stream_error(&stream, &message).await,
     };
 
