@@ -57,6 +57,7 @@
 - HTTP/2: a streamed response, WebSocket or TCP stream is no longer cut off when the edge lowers its flow-control window while libcfd is writing. The write could then report zero bytes written, which ended the stream with an error.
 - A handler's body for a `HEAD` request, or for a 204 or 304 response, is no longer sent to the edge, as in cloudflared, whose HTTP server drops it. HTTP allows no body there, so an HTTP/2 client resets such a response as a protocol error, and a `HEAD` answered with an endless body (an event stream) never finished.
 - Reconnecting waits the `backoff` delay between attempts on different edge addresses when the edge answers and then ends the connection or rejects the registration, as in cloudflared. libcfd used to try every resolved address one right after the other and only then wait, so a tunnel the edge was turning away sent a burst of registrations each time. Addresses that cannot be reached are still skipped at once.
+- A registration the edge rejects as `Unauthorized` is tried again, up to five times with the usual reconnect delay, before the run ends with the error. The credentials of a tunnel created moments ago may not have reached the edge yet, and libcfd used to give up at once; cloudflared retries these rejections for the same reason.
 
 ### Performance
 

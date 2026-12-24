@@ -27,6 +27,11 @@ pub use options::{EdgeOptions, Transport, default_configuration_json};
 use backoff::retry_delay;
 use runtime::{EdgeConnection, EdgeRunParameters, ServeAttempt};
 
+/// How often a registration the edge rejects as unauthorized is tried again.
+/// The credentials of a new tunnel take a moment to reach every edge server;
+/// with the default backoff this allows for up to a minute.
+const MAXIMUM_UNAUTHORIZED_RETRIES: u32 = 5;
+
 /// Orchestrates edge discovery, connection establishment, retries, and
 /// transport selection for a tunnel.
 #[derive(Debug, Clone)]
@@ -136,6 +141,7 @@ impl EdgeConnector {
         #[cfg(not(quic_any))]
         let quic_failures: u8 = 0;
         let mut attempt: u32 = 0;
+        let mut unauthorized_retries: u32 = 0;
 
         loop {
             let transport = select_transport(
@@ -204,12 +210,21 @@ impl EdgeConnector {
                 } = attempt_result;
                 #[cfg(not(quic_any))]
                 let _ = quic_timed_out;
-                let mut duplicate = false;
+                // The edge turned the connection away for a reason that has nothing to do with QUIC.
+                let mut rejected = false;
                 match result {
                     Ok(()) => return Ok(()),
                     Err(Error::Edge(EdgeError::DuplicateConnection(_))) => {
                         tracing::warn!(address = %edge.address, "duplicate connection, trying next edge");
-                        duplicate = true;
+                        rejected = true;
+                    }
+                    Err(error)
+                        if error.is_unauthorized()
+                            && unauthorized_retries < MAXIMUM_UNAUTHORIZED_RETRIES =>
+                    {
+                        unauthorized_retries += 1;
+                        rejected = true;
+                        tracing::warn!(address = %edge.address, "edge does not know the tunnel yet, retrying: {error}");
                     }
                     Err(error) if error.is_permanent() => return Err(error),
                     Err(error) => {
@@ -224,7 +239,7 @@ impl EdgeConnector {
                     tracing::debug!("reconnect backoff reset after a healthy connection period");
                 }
                 #[cfg(quic_any)]
-                if transport == Transport::Quic && !duplicate {
+                if transport == Transport::Quic && !rejected {
                     quic_failures = if healthy {
                         0
                     } else if quic_timed_out {
@@ -245,7 +260,7 @@ impl EdgeConnector {
                     }
                 }
                 #[cfg(not(quic_any))]
-                let _ = duplicate;
+                let _ = rejected;
                 // An address that cannot be reached is skipped at once. An edge that answers and
                 // then fails the connection would do so on every address, so wait in between.
                 if edge_answered && !healthy && index + 1 < edges.len() {
@@ -432,9 +447,9 @@ mod tests {
         );
     }
 
-    /// An edge connection that is established and then fails at once.
+    /// An edge connection whose registration the edge rejects.
     #[cfg(feature = "quick-tunnel")]
-    struct FailingConnection;
+    struct FailingConnection(libcfd_rpc::tunnel::RegistrationFailure);
 
     #[cfg(feature = "quick-tunnel")]
     impl EdgeConnection for FailingConnection {
@@ -442,11 +457,8 @@ mod tests {
             self: Box<Self>,
             _parameters: EdgeRunParameters,
         ) -> std::pin::Pin<Box<dyn Future<Output = ServeAttempt> + Send + 'static>> {
-            let error = Error::registration(libcfd_rpc::tunnel::RegistrationFailure::Retryable {
-                cause: "busy".into(),
-                retry_after: 0,
-            });
-            Box::pin(std::future::ready(ServeAttempt::failed(error)))
+            let attempt = ServeAttempt::failed(Error::registration(self.0));
+            Box::pin(std::future::ready(attempt))
         }
     }
 
@@ -469,7 +481,11 @@ mod tests {
             |_, _| {
                 *tried.lock().unwrap() += 1;
                 std::future::ready(if edge_answers {
-                    Ok(Box::new(FailingConnection) as Box<dyn EdgeConnection>)
+                    let busy = libcfd_rpc::tunnel::RegistrationFailure::Retryable {
+                        cause: "busy".into(),
+                        retry_after: 0,
+                    };
+                    Ok(Box::new(FailingConnection(busy)) as Box<dyn EdgeConnection>)
                 } else {
                     Err(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable).into())
                 })
@@ -492,5 +508,38 @@ mod tests {
     #[tokio::test]
     async fn unreachable_edge_addresses_are_skipped_without_a_delay() {
         assert_eq!(addresses_tried_at_once(false).await, 5);
+    }
+
+    /// The registrations tried before `run` gives up on a permanent rejection.
+    #[cfg(feature = "quick-tunnel")]
+    async fn registrations_before_giving_up(cause: &str) -> u32 {
+        let tried = Mutex::new(0);
+        let connector = EdgeConnector::new(EdgeOptions {
+            backoff: Duration::ZERO,
+            ..EdgeOptions::default()
+        });
+        let address = ([127, 0, 0, 1], 1).into();
+        let running = connector.run_on(
+            || std::future::ready(Ok(vec![EdgeAddress { address }])),
+            |_, _| {
+                *tried.lock().unwrap() += 1;
+                let failure = libcfd_rpc::tunnel::RegistrationFailure::Permanent(cause.into());
+                let connection: Box<dyn EdgeConnection> = Box::new(FailingConnection(failure));
+                std::future::ready(Ok(connection))
+            },
+            Tunnel::quick(crate::tunnel::sample_quick_tunnel()),
+            Origin::http(|_: crate::origin::Request, _: crate::origin::HttpResponder| {}),
+            std::future::pending(),
+        );
+        assert!(running.await.unwrap_err().is_permanent());
+        *tried.lock().unwrap()
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn unauthorized_registration_is_retried_before_giving_up() {
+        let new_tunnel = "Unauthorized: Tunnel not found";
+        assert_eq!(registrations_before_giving_up(new_tunnel).await, 6);
+        assert_eq!(registrations_before_giving_up("Tunnel is banned").await, 1);
     }
 }

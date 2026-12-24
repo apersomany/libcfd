@@ -51,6 +51,19 @@ impl Error {
         )
     }
 
+    /// Whether the edge rejected the registration as unauthorized. It also
+    /// does so for a new tunnel whose credentials have not reached it yet,
+    /// which is why cloudflared keeps retrying these rejections.
+    #[cfg(edge_connection)]
+    pub(crate) fn is_unauthorized(&self) -> bool {
+        matches!(
+            self,
+            Error::Edge(crate::edge::Error::Registration(
+                libcfd_rpc::tunnel::RegistrationFailure::Permanent(cause)
+            )) if cause.contains("Unauthorized")
+        )
+    }
+
     #[cfg(feature = "quick-tunnel")]
     pub(crate) fn quick_tunnel_api(message: impl Into<String>) -> Self {
         Self::Tunnel(crate::tunnel::Error::QuickTunnelApi(message.into()))
