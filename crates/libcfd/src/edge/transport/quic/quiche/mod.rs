@@ -55,10 +55,8 @@ impl Drop for QuicConnection {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         self.close_locked(&mut guard);
         let mut packet = [0u8; MAXIMUM_DATAGRAM_SIZE as usize];
-        while let Ok((written, send_information)) = guard.connection.send(&mut packet) {
-            let _ = self
-                .socket
-                .try_send_to(&packet[..written], send_information.to);
+        while let Ok((written, _)) = guard.connection.send(&mut packet) {
+            let _ = self.socket.try_send(&packet[..written]);
         }
     }
 }
@@ -269,7 +267,7 @@ pub(crate) async fn drive(
     let mut receive_buffer = vec![0u8; RECEIVE_BATCH * RECEIVE_SLOT];
     let mut received = [(0usize, local); RECEIVE_BATCH];
     let mut send_buffer = vec![0u8; SEND_BATCH * PACKET_SIZE];
-    let mut packets = [(0usize, local); SEND_BATCH];
+    let mut lengths = [0usize; SEND_BATCH];
     let mut sequence: u64 = 0;
     let mut last_keepalive = std::time::Instant::now();
     let mut last_writer_retry = std::time::Instant::now();
@@ -291,8 +289,8 @@ pub(crate) async fn drive(
                 while batch < SEND_BATCH {
                     let slot = &mut send_buffer[batch * PACKET_SIZE..(batch + 1) * PACKET_SIZE];
                     match guard.connection.send(slot) {
-                        Ok((written, send_information)) => {
-                            packets[batch] = (written, send_information.to);
+                        Ok((written, _)) => {
+                            lengths[batch] = written;
                             batch += 1;
                         }
                         Err(quiche::Error::Done) => break,
@@ -303,12 +301,13 @@ pub(crate) async fn drive(
                     }
                 }
             }
-            for (index, &(written, to)) in packets[..batch].iter().enumerate() {
+            for (index, &written) in lengths[..batch].iter().enumerate() {
                 let packet = &send_buffer[index * PACKET_SIZE..index * PACKET_SIZE + written];
-                // An awaited send, not try_send_to: its cooperative-scheduling
+                // Migration is disabled. macOS rejects send_to on connected sockets.
+                // An awaited send, not try_send: its cooperative-scheduling
                 // check lets stream tasks on this worker run between packets.
                 // Without it, downloads at a 20 ms round trip were 40% slower.
-                if let Err(error) = socket.send_to(packet, to).await {
+                if let Err(error) = socket.send(packet).await {
                     tracing::debug!(?error, "udp send error");
                     break 'send;
                 }
