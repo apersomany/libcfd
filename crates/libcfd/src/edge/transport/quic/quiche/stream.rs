@@ -35,6 +35,9 @@ struct Shared {
     // EOF belongs to the stream, not one clone: request-body and drain
     // handles may observe the same receive side in succession.
     read_eof: AtomicBool,
+    /// The edge reset the stream or libcfd stopped reading it. quiche reports
+    /// a reset once and then only that no data is available, so remember it.
+    read_failed: AtomicBool,
     finished: AtomicBool,
 }
 
@@ -84,6 +87,7 @@ impl QuicStream {
                 notify,
                 stream_identifier,
                 read_eof: AtomicBool::new(false),
+                read_failed: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
             }),
         }
@@ -130,6 +134,7 @@ impl QuicStream {
 
     /// Stops reading, releasing the flow-control window for abandoned data.
     pub(crate) fn stop_read(&self) {
+        self.shared.read_failed.store(true, Ordering::Relaxed);
         let mut guard = self.shared.inner.lock().unwrap();
         if !guard.closed {
             let _ = guard.connection.stream_shutdown(
@@ -138,7 +143,11 @@ impl QuicStream {
                 0,
             );
         }
+        let waker = guard.read_wakers.remove(&self.shared.stream_identifier);
         drop(guard);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
         self.shared.notify.notify_one();
     }
 }
@@ -170,6 +179,12 @@ impl AsyncRead for QuicStream {
         if this.shared.read_eof.load(Ordering::Relaxed) {
             return Poll::Ready(Ok(0));
         }
+        if this.shared.read_failed.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "stream was reset or stopped",
+            )));
+        }
         match guard
             .connection
             .stream_recv(this.shared.stream_identifier, buffer)
@@ -189,7 +204,10 @@ impl AsyncRead for QuicStream {
                 return Poll::Ready(Ok(bytes_read));
             }
             Err(quiche::Error::Done) | Err(quiche::Error::InvalidStreamState(_)) => {}
-            Err(error) => return Poll::Ready(Err(stream_error(error))),
+            Err(error) => {
+                this.shared.read_failed.store(true, Ordering::Relaxed);
+                return Poll::Ready(Err(stream_error(error)));
+            }
         }
         guard
             .read_wakers

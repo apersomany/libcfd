@@ -505,6 +505,34 @@ fn response_crosses_a_path_with_a_1280_byte_mtu() {
     }
 }
 
+#[tokio::test]
+async fn quiche_reads_keep_failing_after_a_reset_or_a_stop() {
+    use futures_util::io::AsyncReadExt;
+    let (connection, mut server, peer_socket) = driven_pair().await;
+    server.stream_send(1, b"request", false).unwrap();
+    server.stream_send(5, b"request", false).unwrap();
+    let mut buffer = [0u8; 16];
+    for reset in [true, false] {
+        let mut stream = accept_and_read(&connection, &mut server, &peer_socket).await;
+        let mut reader = stream.clone();
+        if reset {
+            server
+                .stream_shutdown(stream.id(), quiche::Shutdown::Write, 7)
+                .unwrap();
+            exchange(&mut server, &peer_socket).await;
+        } else {
+            stream.stop_read();
+        }
+        // The first failure reaches one reader, a later read must fail too.
+        while stream.read(&mut buffer).await.is_ok() {}
+        let again = tokio::time::timeout(Duration::from_secs(1), reader.read(&mut buffer)).await;
+        assert!(
+            matches!(again, Ok(Err(_))),
+            "a read after the stream ended (reset: {reset}) got {again:?}"
+        );
+    }
+}
+
 /// A failed send must not take the packets after it along.
 #[tokio::test]
 async fn packets_after_a_failed_send_still_go_out() {
