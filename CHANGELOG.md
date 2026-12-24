@@ -49,6 +49,7 @@
 - An empty `EdgeOptions::region` counts as unset, as in cloudflared, so the `Endpoint` in named tunnel credentials still picks the edge region. The empty string used to replace it, and the tunnel connected to the global edge.
 - `create_quick_tunnel` works with a `service_url` that has a port or an IPv6 address: the `Host` header now includes the port, which servers that route by host need, and an address such as `https://[::1]:8443` no longer fails with "invalid dns name".
 - libcfd-rpc flushes the stream after each message, so `RpcClient` and `serve_cloudflared` also work over streams that buffer writes. They used to wait forever for the answer to a message that was still in the buffer. libcfd's own transports do not buffer and were not affected.
+- libcfd-rpc: `LIBCFD_UPDATE_PREGENERATED=1 cargo build -p libcfd-rpc` refreshes the committed bindings after an ordinary build too. Cargo used to consider the build fresh and skip the script, so the command did nothing.
 
 ### Performance
 
