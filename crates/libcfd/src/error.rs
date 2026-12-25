@@ -117,6 +117,11 @@ impl Error {
     pub(crate) fn origin_handler(message: impl Into<String>) -> Self {
         Self::Origin(crate::origin::Error::Handler(message.into()))
     }
+
+    #[cfg(edge_connection)]
+    pub(crate) fn worker_panic(message: impl Into<String>) -> Self {
+        Self::Edge(crate::edge::Error::WorkerPanic(message.into()))
+    }
 }
 
 #[cfg(test)]
@@ -155,6 +160,7 @@ mod tests {
             Error::Edge(crate::edge::Error::DuplicateConnection("EDUPCONN".into())),
             Error::Edge(crate::edge::Error::Control(libcfd_rpc::RpcError::Eof)),
             Error::Edge(crate::edge::Error::Io(std::io::Error::other("io"))),
+            Error::Edge(crate::edge::Error::WorkerPanic("boom".into())),
         ]);
         #[cfg(quic_any)]
         errors.extend([

@@ -76,6 +76,7 @@ uuid = { version = "1.24", default-features = false, optional = true }
 webpki-roots = { version = "1.0.10", optional = true }
 
 [dev-dependencies]
+capnp = "0.27"
 fs2 = "0.4"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }

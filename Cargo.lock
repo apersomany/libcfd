@@ -634,6 +634,7 @@ dependencies = [
  "base64",
  "boring",
  "bytes",
+ "capnp",
  "fs2",
  "futures-io",
  "futures-util",
