@@ -36,6 +36,7 @@ const DEFAULT_FEATURES: &[&str] = &[
 pub(crate) struct RegistrationOptions {
     pub features: Vec<String>,
     pub number_previous_attempts: u8,
+    pub conn_index: u8,
     pub origin_local_ip: Vec<u8>,
 }
 
@@ -47,6 +48,7 @@ impl Default for RegistrationOptions {
                 .map(|feature| (*feature).to_string())
                 .collect(),
             number_previous_attempts: 0,
+            conn_index: 0,
             origin_local_ip: Vec::new(),
         }
     }
@@ -122,9 +124,14 @@ pub(crate) async fn register_on_stream<S: AsyncStream + Unpin>(
         account_tag: tunnel.account_tag().to_string(),
         tunnel_secret: tunnel.tunnel_secret().to_vec(),
     };
-    let options = build_connection_options(options);
+    let conn_options = build_connection_options(options);
     let response = client
-        .register_connection(authentication, &tunnel_identifier, 0, &options)
+        .register_connection(
+            authentication,
+            &tunnel_identifier,
+            options.conn_index,
+            &conn_options,
+        )
         .await?;
 
     let details = match response {

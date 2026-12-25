@@ -54,6 +54,7 @@ pub(crate) struct EdgeRunParameters {
     pub configuration_json: Vec<u8>,
     pub grace_period: Duration,
     pub attempt: u32,
+    pub conn_index: u8,
     pub on_remote_configuration:
         Option<Arc<dyn Fn(crate::edge::RemoteConfiguration) + Send + Sync>>,
     pub on_connected: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -95,6 +96,7 @@ async fn run_quic(
         configuration_json,
         grace_period,
         attempt,
+        conn_index,
         on_remote_configuration,
         on_connected,
     } = parameters;
@@ -102,6 +104,7 @@ async fn run_quic(
     let registration_options = RegistrationOptions {
         origin_local_ip: control::socket_ip_bytes(&edge),
         number_previous_attempts: attempt.min(u8::MAX as u32) as u8,
+        conn_index,
         ..Default::default()
     };
     let registration = tokio::select! {
@@ -205,6 +208,7 @@ async fn run_h2(connection: Box<H2EdgeConnection>, parameters: EdgeRunParameters
         configuration_json,
         grace_period,
         attempt,
+        conn_index,
         on_remote_configuration,
         on_connected,
         ..
@@ -212,6 +216,7 @@ async fn run_h2(connection: Box<H2EdgeConnection>, parameters: EdgeRunParameters
     let registration_options = RegistrationOptions {
         origin_local_ip: connection.local_ip.clone(),
         number_previous_attempts: attempt.min(u8::MAX as u32) as u8,
+        conn_index,
         ..Default::default()
     };
     let registered = Event::new();
