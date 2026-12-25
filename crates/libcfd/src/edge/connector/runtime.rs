@@ -54,8 +54,9 @@ pub(crate) struct EdgeRunParameters {
     pub configuration_json: Vec<u8>,
     pub grace_period: Duration,
     pub attempt: u32,
-    pub on_remote_configuration:
-        Option<Arc<dyn Fn(crate::edge::RemoteConfiguration) + Send + Sync>>,
+    /// Shared by all connections of a run, so it knows which configuration
+    /// version is already applied.
+    pub configuration_handler: Arc<EdgeConfigurationHandler>,
     pub on_connected: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -95,7 +96,7 @@ async fn run_quic(
         configuration_json,
         grace_period,
         attempt,
-        on_remote_configuration,
+        configuration_handler,
         on_connected,
     } = parameters;
     // cloudflared sends the edge address as the QUIC `originLocalIp`.
@@ -140,7 +141,6 @@ async fn run_quic(
     }
 
     let connection = Arc::new(*connection);
-    let configuration_handler = Arc::new(EdgeConfigurationHandler::new(on_remote_configuration));
     let stop_accepting = Arc::new(Event::new());
     let serve_result = {
         let serving = serve::serve_requests(
@@ -205,7 +205,7 @@ async fn run_h2(connection: Box<H2EdgeConnection>, parameters: EdgeRunParameters
         configuration_json,
         grace_period,
         attempt,
-        on_remote_configuration,
+        configuration_handler,
         on_connected,
         ..
     } = parameters;
@@ -221,7 +221,7 @@ async fn run_h2(connection: Box<H2EdgeConnection>, parameters: EdgeRunParameters
         origin,
         registration_options: Arc::new(registration_options),
         configuration_json: Arc::new(configuration_json),
-        configuration_handler: Arc::new(EdgeConfigurationHandler::new(on_remote_configuration)),
+        configuration_handler,
         shutdown: shutdown.clone(),
         control_shutdown: Arc::new(Event::new()),
         registered,

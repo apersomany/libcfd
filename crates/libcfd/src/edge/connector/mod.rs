@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::edge::Error as EdgeError;
+use crate::edge::configuration::EdgeConfigurationHandler;
 use crate::edge::event::Event;
 #[cfg(feature = "h2-edge")]
 use crate::edge::transport::h2::H2EdgeConnection;
@@ -136,6 +137,9 @@ impl EdgeConnector {
         tokio::pin!(shutdown);
         let tunnel = Arc::new(tunnel);
         let origin = Arc::new(origin);
+        let configuration_handler = Arc::new(EdgeConfigurationHandler::new(
+            self.options.on_remote_configuration.clone(),
+        ));
         #[cfg(quic_any)]
         let mut quic_failures: u8 = 0;
         // Whether a QUIC connection has registered during this run.
@@ -189,7 +193,7 @@ impl EdgeConnector {
                             configuration_json: self.options.configuration_json.clone(),
                             grace_period: self.options.grace_period,
                             attempt,
-                            on_remote_configuration: self.options.on_remote_configuration.clone(),
+                            configuration_handler: configuration_handler.clone(),
                             on_connected: self.options.on_connected.clone(),
                         });
                         tokio::pin!(run);
@@ -653,5 +657,67 @@ mod tests {
             transports_tried(&[false, false, false, true, false]).await,
             [Quic, Quic, H2, H2, H2]
         );
+    }
+
+    /// An edge connection on which the edge pushes a configuration.
+    #[cfg(feature = "quick-tunnel")]
+    struct PushingConnection(i32);
+
+    #[cfg(feature = "quick-tunnel")]
+    impl EdgeConnection for PushingConnection {
+        fn run(
+            self: Box<Self>,
+            parameters: EdgeRunParameters,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ServeAttempt> + Send + 'static>> {
+            use libcfd_rpc::CloudflaredHandler;
+            parameters
+                .configuration_handler
+                .update_configuration(self.0, br#"{"ingress":[]}"#);
+            let broken = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+            Box::pin(std::future::ready(ServeAttempt::failed(broken.into())))
+        }
+    }
+
+    /// The edge pushes the current configuration on every new connection, and
+    /// an edge server that lags behind may push an older one.
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn applied_configuration_version_survives_a_reconnect() {
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let connector = EdgeConnector::new(EdgeOptions {
+            backoff: Duration::ZERO,
+            on_remote_configuration: Some({
+                let applied = applied.clone();
+                Arc::new(move |configuration| {
+                    applied.lock().unwrap().push(configuration.version);
+                })
+            }),
+            ..EdgeOptions::default()
+        });
+        let pushes = Mutex::new([5, 5, 4, 6].into_iter());
+        let done = Arc::new(tokio::sync::Notify::new());
+        let address = ([127, 0, 0, 1], 1).into();
+        let running = connector.run_on(
+            || std::future::ready(Ok(vec![EdgeAddress { address }])),
+            |_, _| {
+                std::future::ready(match pushes.lock().unwrap().next() {
+                    Some(version) => {
+                        Ok(Box::new(PushingConnection(version)) as Box<dyn EdgeConnection>)
+                    }
+                    None => {
+                        done.notify_one();
+                        Err(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable).into())
+                    }
+                })
+            },
+            Tunnel::quick(crate::tunnel::sample_quick_tunnel()),
+            Origin::http(|_: crate::origin::Request, _: crate::origin::HttpResponder| {}),
+            {
+                let done = done.clone();
+                async move { done.notified().await }
+            },
+        );
+        running.await.unwrap();
+        assert_eq!(*applied.lock().unwrap(), [5, 6]);
     }
 }
