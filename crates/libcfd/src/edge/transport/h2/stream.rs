@@ -190,9 +190,11 @@ impl SendStreamWriter {
                 "stream already closed",
             ));
         }
+        const MAXIMUM_WINDOW: usize = (1 << 31) - 1;
         while !data.is_empty() {
             if self.send.capacity() == 0 {
-                self.send.reserve_capacity(data.len());
+                // h2 narrows this argument to u32 without checking.
+                self.send.reserve_capacity(data.len().min(MAXIMUM_WINDOW));
                 std::future::poll_fn(|context| self.send.poll_capacity(context))
                     .await
                     .ok_or_else(|| {

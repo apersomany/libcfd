@@ -6,7 +6,7 @@
 //! shared `Inner` mutex; blocked readers/writers register their wakers there
 //! and the driver task wakes them as data or flow-control credit arrives.
 //!
-//! quiche 0.29 semantics used here: `stream_recv` returns `Err(Done)` when no
+//! `stream_recv` returns `Err(Done)` when no
 //! data is currently available, `Ok((0, true))` when the peer's FIN has been
 //! consumed, and `Err(InvalidStreamState)` when the stream no longer exists.
 
@@ -229,10 +229,10 @@ impl AsyncWrite for QuicStream {
                 }
                 Err(error) => return Poll::Ready(Err(stream_error(error))),
             }
-            // Calling stream_writable registers this stream so quiche's writable() iterator will yield it.
+            // Wake for partial writes even if the body is larger than the peer's window.
             let _ = guard
                 .connection
-                .stream_writable(this.shared.stream_identifier, buffer.len());
+                .stream_writable(this.shared.stream_identifier, 1);
             guard
                 .write_wakers
                 .insert(this.shared.stream_identifier, context.waker().clone());

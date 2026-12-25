@@ -125,11 +125,10 @@ fn edge_keepalive() -> socket2::TcpKeepalive {
     keepalive
 }
 
-/// Creates a socket for `peer`, applies libcfd's defaults, lets `configure`
-/// adjust it, and returns it in non-blocking mode.
-/// The UDP receive and send buffer sizes requested for QUIC edge sockets.
 const EDGE_UDP_BUFFER_SIZE: usize = 7 * 1024 * 1024;
 
+/// Creates a socket for `peer`, applies libcfd's defaults, lets `configure`
+/// adjust it, and returns it in non-blocking mode.
 fn create(
     kind: SocketKind,
     purpose: SocketPurpose,

@@ -35,18 +35,18 @@
 - Draining the unread part of a request body after the response now stops after 5 seconds in total, over both QUIC and HTTP/2. The time limit used to apply to each read, so a body that kept arriving a byte at a time held the request's task and stream for hours.
 - QUIC requests whose method is not a valid HTTP method are rejected, as cloudflared rejects them. They used to be handed to the HTTP handler as `GET` requests.
 - An HTTP/2 request whose `Cf-Cloudflared-Proxy-Src` header is empty is handled as an HTTP request, as in cloudflared. It used to be handed to the TCP handler.
-- quiche: the end of a response always reaches the edge. With quiche 0.29, a response whose last data the edge acknowledged before libcfd sent the end of the stream lost that end: quiche took the stream as complete and dropped the queued FIN, so the edge waited on the response until its own timeout. Four or more concurrent requests on one connection hit this within a few hundred requests. libcfd now requires quiche 0.30, which fixed it (cloudflare/quiche#2525).
+- Require quiche 0.30.2 to prevent a response's FIN from being dropped when the edge acknowledges the final data before libcfd finishes the stream ([cloudflare/quiche#2525](https://github.com/cloudflare/quiche/issues/2525), [cloudflare/quiche#2804](https://github.com/cloudflare/quiche/pull/2804)).
 - quiche: the connection driver no longer misses wake-ups. A stream read, write or finish that happened while the driver was busy used to wait for the driver's next 50 ms poll before its packets left, adding up to 50 ms to responses and slowing transfers.
 
 ### Performance
 
 - HTTP/2 advertises 1 MiB receive windows per stream and per connection, as cloudflared does, instead of h2's 64 KiB. Request bodies used to arrive at most 64 KiB per round trip to the edge, about 3 MiB/s at a 20 ms round trip.
 - HTTP/2 sends a `Body::from_bytes` response body as it is, in pieces as large as the edge's flow-control window allows, instead of copying it through an 8 KiB buffer into a new allocation per piece. Response headers are serialized without an allocation per header.
-- QUIC writes the response preamble (signature, version and connect response) in one write instead of three, sends a `Body::from_bytes` body in one write, and copies other response bodies in 32 KiB pieces instead of 8 KiB.
+- QUIC writes the response preamble (signature, version and connect response) together and sends `Body::from_bytes` responses directly, without an intermediate copy buffer.
 - Streaming response bodies and WebSocket and TCP streams are copied through a buffer that starts at 8 KiB and doubles up to 64 KiB while reads fill it, so bulk transfers move data in larger pieces while idle streams keep 8 KiB.
 - quiche: the connection driver takes up to 16 packets from quiche per lock, hands received datagrams to quiche 16 at a time, no longer asks the operating system for the socket address on every wake, and wakes the stream-accepting task only when a new stream arrives instead of after every packet.
 - QUIC edge sockets ask for 7 MiB receive and send buffers, as quic-go (and so cloudflared) does. With the usual 208 KiB default, a burst of packets could overflow the socket before libcfd read it, and the losses slowed transfers. The system may grant less (on Linux, `net.core.rmem_max` and `wmem_max`); `configure_socket` can set other sizes.
-- libcfd-rpc sizes the buffer for a QUIC connect request or response to the message, instead of starting every message with an 8 KiB buffer. The encoded bytes are unchanged.
+- libcfd-rpc sizes the initial Cap’n Proto segment to fit the QUIC connect request or response instead of starting with an 8 KiB allocation. The wire format is unchanged.
 - QUIC receive windows grow to cloudflared's limits, 6 MiB per stream and 30 MiB per connection. quinn does not grow its windows, so it now advertises those sizes from the start; it used to advertise 512 KiB and 2 MiB, which held each upload to 512 KiB per round trip to the edge (about 20 MiB/s at a 20 ms round trip). quiche keeps starting at 512 KiB and now grows to the same limits instead of its own 16 MiB and 24 MiB.
 
 ## 0.4.1
