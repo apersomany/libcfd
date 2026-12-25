@@ -63,6 +63,7 @@
 - `Transport::Auto` goes back to QUIC after a network outage. A few seconds without a network used up the allowed QUIC failures, and libcfd then stayed on HTTP/2 for as long as it ran, although QUIC had worked before. Once QUIC has worked, it now starts over with QUIC if HTTP/2 cannot connect either, and gives QUIC one try each time an HTTP/2 connection ends.
 - The fallback edge hostnames follow the region. When the SRV lookup failed, a tunnel set to a region such as `us` or `fed` connected to the global `region1.v2.argotunnel.com` instead of `us-region1.v2.argotunnel.com`, so its traffic could leave the region without a word.
 - A remote configuration that is already applied is not applied again after a reconnect, as in cloudflared. The edge pushes the configuration on every new connection, so `on_remote_configuration` used to run again after each reconnect, and an edge server that lagged behind could put an older configuration back.
+- `create_quick_tunnel` moves on from an address that never answers. Such an address, for example over an IPv6 route that silently drops packets, used to take up the whole `http_timeout`, so the request failed although the next address worked. Each address now gets an even share of the time, as in Go.
 
 ### Performance
 
