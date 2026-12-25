@@ -76,6 +76,7 @@ Each of these let a visitor of a tunnel hold up or end its connections (denial o
 - HTTP/2: the part of a request body that a handler does not read is discarded as soon as the handler drops the request. It used to be kept until the response ended, taking up the receive window that all requests on the connection share, so one upload to an endpoint that ignores it and answers with a long response (an event stream, a large download) could hold up every other upload.
 - HTTP/2: a request whose visitor leaves before the origin has answered ends at once. Its task used to wait until the handler answered, however long that took.
 - HTTP/2: requests that the `h2` crate rejects as malformed, such as a URL with a raw `<` in its query, no longer add up until the connection closes. After 1,024 of them over the life of a connection, h2 closed it and with it every request in progress.
+- HTTP/2: visitors who leave at the same moment, or who send many small WebSocket messages or upload pieces, no longer make the `h2` crate close the connection. Its default limits for both are meant for a connection from one client, and closing it ended every request in progress.
 
 ### Performance
 

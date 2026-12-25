@@ -111,6 +111,12 @@ impl H2EdgeConnection {
 /// 64 KiB per round trip to the edge.
 const RECEIVE_WINDOW: u32 = 1024 * 1024;
 
+/// Requests that may be reset before they are accepted.
+const MAXIMUM_PENDING_RESETS: usize = 1 << 16;
+/// Overhead that unread small DATA frames may add up to; h2 counts up to 256
+/// bytes for each.
+const DATA_FRAME_BUDGET: usize = 64 * 1024 * 1024;
+
 /// libcfd's HTTP/2 server settings for edge connections.
 fn server_builder() -> h2::server::Builder {
     let mut builder = h2::server::Builder::new();
@@ -119,6 +125,12 @@ fn server_builder() -> h2::server::Builder {
         // h2 counts the requests it rejects as malformed over the connection's whole life and
         // closes the connection at 1024. Visitors can send such requests, so do not count them.
         .max_local_error_reset_streams(None)
+        // By default h2 closes the connection when more than 20 requests are reset before they
+        // are accepted, and when a few hundred to a few thousand small DATA frames wait to be
+        // read. Visitors cause both, by leaving or by sending small messages, and Go's server, as
+        // cloudflared sets it up, has neither limit. The receive window still bounds what is buffered.
+        .max_pending_accept_reset_streams(MAXIMUM_PENDING_RESETS)
+        .data_frame_budget(DATA_FRAME_BUDGET)
         .initial_window_size(RECEIVE_WINDOW)
         .initial_connection_window_size(RECEIVE_WINDOW);
     builder
@@ -470,6 +482,94 @@ mod tests {
             .expect("shutdown did not end with the last request")
             .unwrap()
             .unwrap();
+    }
+
+    /// Sends raw frames to libcfd in one piece, then one more request, and
+    /// returns whether that request was served. Handlers keep every request.
+    #[cfg(feature = "quick-tunnel")]
+    async fn request_after_raw_frames_is_served(frames: &[u8], next_stream: u32) -> bool {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut edge, server_io) = tokio::io::duplex(1024 * 1024);
+        edge.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+            .await
+            .unwrap();
+        let server = server_builder().handshake(server_io).await.unwrap();
+        let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = test_support::shared(Origin::http(
+            move |request: crate::origin::Request, respond: crate::origin::HttpResponder| {
+                request_tx.send((request, respond)).unwrap();
+            },
+        ));
+        let serving = tokio::spawn(serve_connection(server, shared));
+        let (mut read, mut write) = tokio::io::split(edge);
+        tokio::spawn(async move {
+            let mut discarded = vec![0; 4096];
+            while read
+                .read(&mut discarded)
+                .await
+                .is_ok_and(|length| length > 0)
+            {}
+        });
+        write.write_all(frames).await.unwrap();
+        write
+            .write_all(&raw_frame(1, 0x5, next_stream, RAW_LAST_REQUEST))
+            .await
+            .unwrap();
+        let mut requests = Vec::new();
+        let served = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some((request, respond)) = request_rx.recv().await {
+                let last =
+                    request.method == http::Method::POST && request.uri.path() == "/index.html";
+                requests.push((request, respond));
+                if last {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        !serving.is_finished() && served == Ok(true)
+    }
+
+    /// `:method: POST`, `:scheme: http` and `:path: /index.html` from HPACK's
+    /// static table.
+    #[cfg(feature = "quick-tunnel")]
+    const RAW_LAST_REQUEST: &[u8] = &[0x83, 0x86, 0x85];
+
+    #[cfg(feature = "quick-tunnel")]
+    fn raw_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+        let mut frame = u32::try_from(payload.len()).unwrap().to_be_bytes()[1..].to_vec();
+        frame.extend([kind, flags]);
+        frame.extend(stream.to_be_bytes());
+        frame.extend(payload);
+        frame
+    }
+
+    /// Many visitors leaving at the same moment.
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn a_burst_of_reset_requests_does_not_close_the_connection() {
+        let mut frames = Vec::new();
+        for index in 0..500u32 {
+            let stream = index * 2 + 1;
+            // `:method: GET`, `:scheme: http`, `:path: /`, then CANCEL.
+            frames.extend(raw_frame(1, 0x5, stream, &[0x82, 0x86, 0x84]));
+            frames.extend(raw_frame(3, 0, stream, &8u32.to_be_bytes()));
+        }
+        assert!(request_after_raw_frames_is_served(&frames, 1001).await);
+    }
+
+    /// Small WebSocket messages or upload pieces that the origin has not
+    /// read yet.
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn many_small_unread_pieces_do_not_close_the_connection() {
+        let mut frames = raw_frame(1, 0x4, 1, &[0x83, 0x86, 0x84]);
+        for _ in 0..50_000 {
+            frames.extend(raw_frame(0, 0, 1, b"x"));
+        }
+        assert!(request_after_raw_frames_is_served(&frames, 3).await);
     }
 
     #[cfg(feature = "quick-tunnel")]
