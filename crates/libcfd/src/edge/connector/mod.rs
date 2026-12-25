@@ -138,6 +138,9 @@ impl EdgeConnector {
         let origin = Arc::new(origin);
         #[cfg(quic_any)]
         let mut quic_failures: u8 = 0;
+        // Whether a QUIC connection has registered during this run.
+        #[cfg(quic_any)]
+        let mut quic_works = false;
         #[cfg(not(quic_any))]
         let quic_failures: u8 = 0;
         let mut attempt: u32 = 0;
@@ -239,10 +242,14 @@ impl EdgeConnector {
                     tracing::debug!("reconnect backoff reset after a healthy connection period");
                 }
                 #[cfg(quic_any)]
+                if transport == Transport::Quic {
+                    quic_works |= registered_at.is_some();
+                }
+                #[cfg(quic_any)]
                 if transport == Transport::Quic && !rejected {
                     quic_failures = if healthy {
                         0
-                    } else if quic_timed_out {
+                    } else if quic_timed_out && !quic_works {
                         // An idle timeout means UDP is being dropped, so fall
                         // back at once, as cloudflared does.
                         self.options.maximum_quic_failures
@@ -258,6 +265,17 @@ impl EdgeConnector {
                         tracing::info!(quic_failures, "falling back from QUIC to HTTP/2");
                         break;
                     }
+                } else if quic_works && !rejected {
+                    // QUIC worked before the fallback. If HTTP/2 cannot connect
+                    // either, the network was down, so QUIC is not to blame.
+                    // Otherwise try QUIC once each time an HTTP/2 connection ends.
+                    quic_failures = if registered_at.is_some() {
+                        self.options.maximum_quic_failures.saturating_sub(1)
+                    } else {
+                        0
+                    };
+                    tracing::info!("returning from HTTP/2 to QUIC");
+                    break;
                 }
                 #[cfg(not(quic_any))]
                 let _ = rejected;
@@ -541,5 +559,99 @@ mod tests {
         let new_tunnel = "Unauthorized: Tunnel not found";
         assert_eq!(registrations_before_giving_up(new_tunnel).await, 6);
         assert_eq!(registrations_before_giving_up("Tunnel is banned").await, 1);
+    }
+
+    /// An edge connection that registers and then breaks.
+    #[cfg(all(quic_any, feature = "h2-edge", feature = "quick-tunnel"))]
+    struct BreakingConnection;
+
+    #[cfg(all(quic_any, feature = "h2-edge", feature = "quick-tunnel"))]
+    impl EdgeConnection for BreakingConnection {
+        fn run(
+            self: Box<Self>,
+            _parameters: EdgeRunParameters,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ServeAttempt> + Send + 'static>> {
+            let attempt = ServeAttempt {
+                registered_at: Some(std::time::Instant::now()),
+                ..ServeAttempt::failed(Error::quic("idle timeout"))
+            };
+            Box::pin(std::future::ready(attempt))
+        }
+    }
+
+    /// The transports `Transport::Auto` tries when the connection attempts
+    /// succeed or fail as in `reachable`, with two QUIC failures allowed.
+    #[cfg(all(quic_any, feature = "h2-edge", feature = "quick-tunnel"))]
+    async fn transports_tried(reachable: &[bool]) -> Vec<Transport> {
+        let tried = Mutex::new(Vec::new());
+        let done = Arc::new(tokio::sync::Notify::new());
+        let connector = EdgeConnector::new(EdgeOptions {
+            transport: Transport::Auto,
+            maximum_quic_failures: 2,
+            backoff: Duration::ZERO,
+            grace_period: Duration::ZERO,
+            ..EdgeOptions::default()
+        });
+        let edges: Vec<_> = (1..=9)
+            .map(|port| EdgeAddress {
+                address: ([127, 0, 0, 1], port).into(),
+            })
+            .collect();
+        let running = connector.run_on(
+            || std::future::ready(Ok(edges.clone())),
+            |transport, _| {
+                let mut tried = tried.lock().unwrap();
+                let connected = match reachable.get(tried.len()) {
+                    Some(true) => Ok(Box::new(BreakingConnection) as Box<dyn EdgeConnection>),
+                    Some(false) => {
+                        Err(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable).into())
+                    }
+                    None => {
+                        done.notify_one();
+                        return futures_util::future::Either::Left(std::future::pending());
+                    }
+                };
+                tried.push(transport);
+                futures_util::future::Either::Right(std::future::ready(connected))
+            },
+            Tunnel::quick(crate::tunnel::sample_quick_tunnel()),
+            Origin::http(|_: crate::origin::Request, _: crate::origin::HttpResponder| {}),
+            {
+                let done = done.clone();
+                async move { done.notified().await }
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("the connector stopped trying")
+            .unwrap();
+        tried.into_inner().unwrap()
+    }
+
+    #[cfg(all(quic_any, feature = "h2-edge", feature = "quick-tunnel"))]
+    #[tokio::test]
+    async fn auto_returns_to_quic_after_a_network_outage() {
+        use Transport::{H2, Quic};
+        // QUIC works, then the network is down for five attempts.
+        assert_eq!(
+            transports_tried(&[true, false, false, false, false, false, true]).await,
+            [Quic, Quic, Quic, H2, Quic, Quic, H2]
+        );
+        // The next network only lets HTTP/2 through; QUIC gets one try each
+        // time that connection ends.
+        assert_eq!(
+            transports_tried(&[true, false, false, true, false, true, true]).await,
+            [Quic, Quic, Quic, H2, Quic, H2, Quic]
+        );
+    }
+
+    #[cfg(all(quic_any, feature = "h2-edge", feature = "quick-tunnel"))]
+    #[tokio::test]
+    async fn auto_stays_on_http2_where_quic_never_worked() {
+        use Transport::{H2, Quic};
+        assert_eq!(
+            transports_tried(&[false, false, false, true, false]).await,
+            [Quic, Quic, H2, H2, H2]
+        );
     }
 }

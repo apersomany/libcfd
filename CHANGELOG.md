@@ -60,6 +60,7 @@
 - A registration the edge rejects as `Unauthorized` is tried again, up to five times with the usual reconnect delay, before the run ends with the error. The credentials of a tunnel created moments ago may not have reached the edge yet, and libcfd used to give up at once; cloudflared retries these rejections for the same reason.
 - QUIC: an HTTP handler that answers before it has read the whole request body can read the rest. libcfd used to start discarding the body as soon as the response was sent, so the handler lost parts of it and still saw a normal end: a 1 MB upload saved in the background came out between 10 KB and 200 KB short, with no error. As over HTTP/2, libcfd now discards only a body the handler has dropped.
 - QUIC: shutting a connection down waits until the edge has received the responses that just ended. libcfd used to close the connection as soon as the last request's task was done, which discards everything still being sent, so with quinn up to several megabytes at the end of a response were lost and visitors saw a broken download.
+- `Transport::Auto` goes back to QUIC after a network outage. A few seconds without a network used up the allowed QUIC failures, and libcfd then stayed on HTTP/2 for as long as it ran, although QUIC had worked before. Once QUIC has worked, it now starts over with QUIC if HTTP/2 cannot connect either, and gives QUIC one try each time an HTTP/2 connection ends.
 
 ### Performance
 
