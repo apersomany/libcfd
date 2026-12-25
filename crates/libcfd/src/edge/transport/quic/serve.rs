@@ -1,15 +1,18 @@
 //! Serving incoming edge streams to the origin handlers.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures_util::io::{AsyncReadExt, AsyncWriteExt};
+use futures_util::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use libcfd_rpc::quic::{
     ConnectRequest, ConnectResponse, ConnectionType, DATA_STREAM_PROTOCOL_SIGNATURE, HTTP_HOST_KEY,
     HTTP_METHOD_KEY, HTTP_STATUS_KEY, PROTOCOL_V1, RPC_STREAM_PROTOCOL_SIGNATURE,
     encode_connect_response, read_connect_request,
 };
 use libcfd_rpc::{AsyncStream, CloudflaredHandler};
+use tokio::sync::oneshot;
 
 use crate::edge::configuration::EdgeConfigurationHandler;
 use crate::edge::control::RPC_TIMEOUT;
@@ -25,6 +28,9 @@ const HEADER_KEY_PREFIX: &str = "HttpHeader:";
 const DRAIN_LIMIT: u64 = 256 * 1024;
 /// Max time spent draining an unread request body after the handler returns.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long after the response the handler has to drop the request body for
+/// libcfd to drain the rest of it.
+const BODY_DROP_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Accepts incoming streams and dispatches each new data stream to a
 /// per-request task. The control stream (id 0) is never yielded by
@@ -125,12 +131,34 @@ async fn serve_stream(
     }
 }
 
+/// The request body handed to the HTTP handler. The drop of `_reading` tells
+/// the serve task that the handler is done with it.
+struct RequestBody {
+    stream: QuicStream,
+    _reading: oneshot::Sender<()>,
+}
+
+impl AsyncRead for RequestBody {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_read(context, buffer)
+    }
+}
+
 async fn handle_quic_http(
     origin: &Origin,
     connect: ConnectRequest,
     stream: QuicStream,
 ) -> Result<()> {
-    let request = build_request(&connect, Body::from_reader(stream.clone()))?;
+    let (reading, body_dropped) = oneshot::channel();
+    let request_body = RequestBody {
+        stream: stream.clone(),
+        _reading: reading,
+    };
+    let request = build_request(&connect, Body::from_reader(request_body))?;
 
     let method = request.method.clone();
     let (responder, receiver) = HttpResponder::channel();
@@ -158,9 +186,16 @@ async fn handle_quic_http(
     }
     tracing::trace!(stream = stream.id(), "response sent");
 
-    // Drain unconsumed request body bytes so the edge's flow-control credit is not held forever.
     response_stream.finish();
-    drain_unread(stream).await;
+    // Drain what the handler left of the request body so the edge's
+    // flow-control credit is not held forever. A handler that still holds the
+    // body may be reading it; the stream is released when it drops the body.
+    if tokio::time::timeout(BODY_DROP_TIMEOUT, body_dropped)
+        .await
+        .is_ok()
+    {
+        drain_unread(stream).await;
+    }
     Ok(())
 }
 
@@ -350,10 +385,7 @@ async fn drain_unread(stream: QuicStream) {
 
 /// Reads and discards what is left of a request body within the byte, read
 /// count and time limits. Returns whether the body ended within them.
-async fn drain_within_limits<R: futures_util::io::AsyncRead + Unpin>(
-    drain: &mut R,
-    timeout: Duration,
-) -> bool {
+async fn drain_within_limits<R: AsyncRead + Unpin>(drain: &mut R, timeout: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut buffer = [0u8; 8192];
     let mut total: u64 = 0;
