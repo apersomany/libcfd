@@ -63,6 +63,10 @@ pub struct EdgeOptions {
     /// Adjusts each socket opened for edge discovery and edge connections
     /// before it binds or connects. See [`ConfigureSocket`].
     pub configure_socket: Option<ConfigureSocket>,
+    /// Number of concurrent high-availability edge connections (`conn_index`
+    /// `0..ha_connections`). Cloudflare marks tunnels with fewer than 4
+    /// connections as degraded; defaults to `1` for library compatibility.
+    pub ha_connections: u8,
 }
 
 impl std::fmt::Debug for EdgeOptions {
@@ -90,6 +94,7 @@ impl std::fmt::Debug for EdgeOptions {
                 "configure_socket",
                 &self.configure_socket.as_ref().map(|_| "<callback>"),
             )
+            .field("ha_connections", &self.ha_connections)
             .finish()
     }
 }
@@ -109,6 +114,7 @@ impl Default for EdgeOptions {
             on_remote_configuration: None,
             on_connected: None,
             configure_socket: None,
+            ha_connections: 1,
         }
     }
 }
