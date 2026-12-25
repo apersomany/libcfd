@@ -70,8 +70,8 @@ pub(crate) async fn discover_edges(
         }
         _ => {
             tracing::debug!("SRV lookup unavailable, using fallback edge hostnames");
-            for host in FALLBACK_EDGES {
-                for ip in resolve_host(host, ip_version).await {
+            for host in fallback_edges(region) {
+                for ip in resolve_host(&host, ip_version).await {
                     let address = EdgeAddress {
                         address: SocketAddr::new(ip, FALLBACK_EDGE_PORT),
                     };
@@ -94,6 +94,19 @@ fn matches_version(ip: IpAddr, ip_version: Option<&str>) -> bool {
         Some("6") | Some("v6") => ip.is_ipv6(),
         _ => true,
     }
+}
+
+/// The well-known edge hostnames of a region, such as
+/// `us-region1.v2.argotunnel.com`.
+fn fallback_edges(region: Option<&str>) -> Vec<String> {
+    let region = match region {
+        Some(region) if !region.is_empty() => format!("{region}-"),
+        _ => String::new(),
+    };
+    FALLBACK_EDGES
+        .iter()
+        .map(|host| format!("{region}{host}"))
+        .collect()
 }
 
 async fn resolve_host(host: &str, ip_version: Option<&str>) -> Vec<IpAddr> {
@@ -484,6 +497,20 @@ fn random16() -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_hostnames_stay_in_the_region() {
+        let global = ["region1.v2.argotunnel.com", "region2.v2.argotunnel.com"];
+        assert_eq!(fallback_edges(None), global);
+        assert_eq!(fallback_edges(Some("")), global);
+        assert_eq!(
+            fallback_edges(Some("us")),
+            [
+                "us-region1.v2.argotunnel.com",
+                "us-region2.v2.argotunnel.com"
+            ]
+        );
+    }
 
     const TEST_DNS_ID: u16 = 0x1234;
     const STANDARD_RESPONSE_FLAGS: u16 = 0x8180;
