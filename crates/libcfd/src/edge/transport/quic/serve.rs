@@ -95,6 +95,18 @@ pub(crate) async fn serve_requests(
 async fn serve_stream(
     origin: &Origin,
     configuration_handler: &EdgeConfigurationHandler,
+    stream: QuicStream,
+) -> Result<()> {
+    dispatch_stream(origin, configuration_handler, stream.clone()).await?;
+    // Closing the connection drops what the edge has not received yet, so
+    // the stream counts as in flight until it has.
+    stream.delivered().await;
+    Ok(())
+}
+
+async fn dispatch_stream(
+    origin: &Origin,
+    configuration_handler: &EdgeConfigurationHandler,
     mut stream: QuicStream,
 ) -> Result<()> {
     let mut signature = [0u8; 6];

@@ -59,6 +59,7 @@
 - Reconnecting waits the `backoff` delay between attempts on different edge addresses when the edge answers and then ends the connection or rejects the registration, as in cloudflared. libcfd used to try every resolved address one right after the other and only then wait, so a tunnel the edge was turning away sent a burst of registrations each time. Addresses that cannot be reached are still skipped at once.
 - A registration the edge rejects as `Unauthorized` is tried again, up to five times with the usual reconnect delay, before the run ends with the error. The credentials of a tunnel created moments ago may not have reached the edge yet, and libcfd used to give up at once; cloudflared retries these rejections for the same reason.
 - QUIC: an HTTP handler that answers before it has read the whole request body can read the rest. libcfd used to start discarding the body as soon as the response was sent, so the handler lost parts of it and still saw a normal end: a 1 MB upload saved in the background came out between 10 KB and 200 KB short, with no error. As over HTTP/2, libcfd now discards only a body the handler has dropped.
+- QUIC: shutting a connection down waits until the edge has received the responses that just ended. libcfd used to close the connection as soon as the last request's task was done, which discards everything still being sent, so with quinn up to several megabytes at the end of a response were lost and visitors saw a broken download.
 
 ### Performance
 

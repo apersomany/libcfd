@@ -270,6 +270,21 @@ impl QuicStream {
         }
     }
 
+    /// Waits until the edge has received everything written to a finished
+    /// stream, or no longer wants it.
+    pub(crate) async fn delivered(&self) {
+        let stopped = self
+            .halves
+            .send
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|send| send.stopped());
+        if let Some(stopped) = stopped {
+            let _ = stopped.await;
+        }
+    }
+
     /// Stops reading, releasing the flow-control window for abandoned data.
     pub(crate) fn stop_read(&self) {
         if let Some(receive) = self.halves.receive.lock().unwrap().as_mut() {

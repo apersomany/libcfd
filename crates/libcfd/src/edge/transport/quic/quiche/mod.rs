@@ -3,7 +3,7 @@
 mod stream;
 mod tls;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Waker;
@@ -30,6 +30,8 @@ pub(crate) struct Inner {
     /// Streams handed to the serve loop and still held; the control stream
     /// (id 0) is served by the RPC client, not the request path.
     pub(crate) accepted: HashSet<u64>,
+    /// The streams finished last, whose data the edge may still be missing.
+    pub(crate) finished: VecDeque<u64>,
     pub(crate) established: bool,
     pub(crate) closed: bool,
     pub(crate) timed_out: bool,
@@ -97,6 +99,7 @@ impl QuicConnection {
             read_wakers: HashMap::new(),
             write_wakers: HashMap::new(),
             accepted: HashSet::from([0]),
+            finished: VecDeque::new(),
             established: false,
             closed: false,
             timed_out: false,
@@ -188,9 +191,12 @@ impl QuicConnection {
         self.inner.lock().unwrap().timed_out
     }
 
-    /// Closes the connection and waits up to `grace_period` for the driver
+    /// Lets the edge receive what finished streams still have in flight, then
+    /// closes the connection and waits up to `grace_period` for the driver
     /// task to flush and exit, aborting it if the timeout expires.
     pub(crate) async fn close_and_wait(&mut self, grace_period: Duration) {
+        let limit = grace_period.min(DELIVERY_TIMEOUT);
+        let _ = tokio::time::timeout(limit, self.finished_streams_delivered()).await;
         self.close();
         if tokio::time::timeout(grace_period, &mut self.driver)
             .await
@@ -198,6 +204,27 @@ impl QuicConnection {
         {
             self.driver.abort();
             let _ = (&mut self.driver).await;
+        }
+    }
+
+    /// quiche drops a stream once the edge has received all of it and ended
+    /// its own side, but does not signal it, so this checks at an interval.
+    async fn finished_streams_delivered(&self) {
+        loop {
+            {
+                let mut guard = self.inner.lock().unwrap();
+                let Inner {
+                    connection,
+                    finished,
+                    closed,
+                    ..
+                } = &mut *guard;
+                finished.retain(|identifier| connection.stream_capacity(*identifier).is_ok());
+                if *closed || finished.is_empty() {
+                    return;
+                }
+            }
+            tokio::time::sleep(DELIVERY_CHECK_INTERVAL).await;
         }
     }
 
@@ -282,6 +309,12 @@ fn describe_close(connection: &quiche::Connection) -> String {
     }
 }
 
+/// Finished streams to remember: more than can end within the round trip or
+/// two their last data takes to arrive.
+const FINISHED_STREAMS: usize = 1024;
+/// How long closing waits for the data of finished streams to arrive.
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
+const DELIVERY_CHECK_INTERVAL: Duration = Duration::from_millis(5);
 const WRITER_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// Packets the driver takes from quiche per lock of the connection.
 const SEND_BATCH: usize = 16;

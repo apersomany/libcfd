@@ -19,7 +19,7 @@ use std::task::{Context, Poll};
 use futures_util::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
 
-use super::Inner;
+use super::{FINISHED_STREAMS, Inner};
 
 #[derive(Clone)]
 pub(crate) struct QuicStream {
@@ -106,10 +106,21 @@ impl QuicStream {
             let _ = guard
                 .connection
                 .stream_send(self.shared.stream_identifier, &[], true);
+            // The edge may keep its side of the control stream (id 0) open.
+            if self.shared.stream_identifier != 0 {
+                if guard.finished.len() == FINISHED_STREAMS {
+                    guard.finished.pop_front();
+                }
+                guard.finished.push_back(self.shared.stream_identifier);
+            }
         }
         drop(guard);
         self.shared.notify.notify_one();
     }
+
+    /// Does nothing: quiche does not tell when a stream's data has been
+    /// received, so closing the connection waits for that instead.
+    pub(crate) async fn delivered(&self) {}
 
     /// Resets the write side (the edge sees a stream reset instead of EOF).
     pub(crate) fn cancel_write(&self) {

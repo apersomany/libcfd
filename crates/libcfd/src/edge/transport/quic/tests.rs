@@ -174,6 +174,26 @@ async fn handler_reads_the_whole_body_after_answering() {
     assert_eq!(read.unwrap(), UPLOAD);
 }
 
+/// Shutting down right after a response ends must not cut off its last bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn response_finished_during_shutdown_arrives_whole() {
+    const RESPONSE: usize = 1_000_000;
+    let edge = serve(Origin::http(|_: Request, respond: HttpResponder| {
+        respond.send(ok(Body::from_bytes(vec![7u8; RESPONSE])));
+    }))
+    .await;
+
+    let (mut send, mut receive) = edge.request().await;
+    send.finish().unwrap();
+    let mut start = [0u8; 1];
+    receive.read_exact(&mut start).await.unwrap();
+    edge.stop.fire();
+    let response = soon("the response", receive.read_to_end(2 * RESPONSE))
+        .await
+        .expect("the response was cut off");
+    assert!(response.len() > RESPONSE);
+}
+
 /// A response larger than the edge's flow-control window goes on as soon as
 /// the edge makes room, not when some timer next retries the write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
