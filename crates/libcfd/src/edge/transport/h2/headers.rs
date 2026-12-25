@@ -31,14 +31,22 @@ const TRACING_INTERNAL_HEADER: &str = "cf-int-cloudflared-tracing";
 /// Serializes HTTP/1 headers as `[base64(name):base64(value);]`, exactly like
 /// cloudflared's `SerializeHeaders`, which encodes the raw value bytes.
 pub(crate) fn serialize_headers<N: AsRef<[u8]>, V: AsRef<[u8]>>(headers: &[(N, V)]) -> String {
-    let mut output = String::new();
+    let encoded_length: usize = headers
+        .iter()
+        .map(|(name, value)| {
+            base64::encoded_len(name.as_ref().len(), false).unwrap_or(0)
+                + base64::encoded_len(value.as_ref().len(), false).unwrap_or(0)
+                + 2
+        })
+        .sum();
+    let mut output = String::with_capacity(encoded_length);
     for (name, value) in headers {
         if !output.is_empty() {
             output.push(';');
         }
-        output.push_str(&encode_base64(name.as_ref()));
+        BASE64.encode_string(name.as_ref(), &mut output);
         output.push(':');
-        output.push_str(&encode_base64(value.as_ref()));
+        BASE64.encode_string(value.as_ref(), &mut output);
     }
     output
 }
@@ -65,13 +73,11 @@ pub(crate) fn deserialize_headers(serialized: &str) -> Vec<(String, String)> {
     output
 }
 
-fn encode_base64(input: &[u8]) -> String {
-    base64::engine::general_purpose::STANDARD_NO_PAD.encode(input)
-}
+const BASE64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD_NO_PAD;
 
 #[cfg(test)]
 fn decode_base64(input: &str) -> Result<String, base64::DecodeError> {
-    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD.decode(input)?;
+    let bytes = BASE64.decode(input)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -80,18 +86,19 @@ fn decode_base64(input: &str) -> Result<String, base64::DecodeError> {
 /// serialization, and response metadata).
 pub(crate) fn encode_response_headers(response: &Response) -> http::HeaderMap {
     let mut headers = http::HeaderMap::new();
-    let mut user_headers: Vec<(&str, &[u8])> = Vec::new();
+    let mut user_headers: Vec<(&str, &[u8])> = Vec::with_capacity(response.headers.len());
     for (name, value) in response.headers.iter() {
-        let lower = name.as_str().to_ascii_lowercase();
-        if lower == "content-length" {
+        // `HeaderName` is always lowercase.
+        let lower = name.as_str();
+        if name == http::header::CONTENT_LENGTH {
             headers.append(name.clone(), value.clone());
         }
         if lower == TRACING_INTERNAL_HEADER {
             headers.insert(TRACING_INTERNAL_HEADER, value.clone());
             continue;
         }
-        if !is_control_response_header(&lower) || is_websocket_client_header(&lower) {
-            user_headers.push((name.as_str(), value.as_bytes()));
+        if !is_control_response_header(lower) || is_websocket_client_header(lower) {
+            user_headers.push((lower, value.as_bytes()));
         }
     }
     if !user_headers.is_empty() {

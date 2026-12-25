@@ -12,6 +12,9 @@
 
 pub(crate) mod serve;
 
+#[cfg(all(test, libcfd_perf, feature = "quic-edge-quinn"))]
+mod perf;
+
 #[cfg(feature = "quic-edge-quiche")]
 mod quiche;
 #[cfg(quic_quinn)]
@@ -33,6 +36,15 @@ pub(crate) const EDGE_ALPN: &[u8] = b"argotunnel";
 pub(crate) const MAXIMUM_DATAGRAM_SIZE: u16 = 1350;
 pub(crate) const MAXIMUM_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+/// The receive windows quiche starts with; it grows them as they fill.
+#[cfg_attr(not(quic_quiche), allow(dead_code))]
 pub(crate) const STREAM_RECEIVE_WINDOW: u64 = 512 * 1024;
+#[cfg_attr(not(quic_quiche), allow(dead_code))]
 pub(crate) const CONNECTION_RECEIVE_WINDOW: u64 = 2 * 1024 * 1024;
+/// The largest receive windows libcfd lets a stream and the connection grow
+/// to: cloudflared's defaults for `--quic-stream-level-flow-control-limit`
+/// (6 MiB) and `--quic-connection-level-flow-control-limit` (30 MiB), up to
+/// which quic-go grows its windows from 512 KiB.
+pub(crate) const MAXIMUM_STREAM_RECEIVE_WINDOW: u64 = 6 * 1024 * 1024;
+pub(crate) const MAXIMUM_CONNECTION_RECEIVE_WINDOW: u64 = 30 * 1024 * 1024;
 pub(crate) const MAXIMUM_INCOMING_STREAMS: u64 = 256;

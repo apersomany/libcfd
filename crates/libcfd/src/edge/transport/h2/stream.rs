@@ -181,6 +181,38 @@ impl SendStreamWriter {
         }
     }
 
+    /// Sends `data` as the rest of the body, without copying it, as
+    /// flow-control capacity allows.
+    pub(crate) async fn write_bytes(&mut self, mut data: Bytes) -> io::Result<()> {
+        if self.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "stream already closed",
+            ));
+        }
+        const MAXIMUM_WINDOW: usize = (1 << 31) - 1;
+        while !data.is_empty() {
+            if self.send.capacity() == 0 {
+                // h2 narrows this argument to u32 without checking.
+                self.send.reserve_capacity(data.len().min(MAXIMUM_WINDOW));
+                std::future::poll_fn(|context| self.send.poll_capacity(context))
+                    .await
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::ConnectionReset, "stream reset by peer")
+                    })?
+                    .map_err(io::Error::other)?;
+            }
+            let length = self.send.capacity().min(data.len());
+            if length > 0 {
+                let chunk = data.split_to(length);
+                self.send
+                    .send_data(chunk, false)
+                    .map_err(io::Error::other)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Resolves once the peer resets the stream.
     pub(crate) fn poll_reset(
         &mut self,

@@ -20,9 +20,9 @@ pub mod stream;
 
 pub use self::http::body::{Body, Request, Response};
 pub use http::HttpOrigin;
-#[cfg(edge_connection)]
-pub(crate) use pump::pump;
 pub use pump::websocket_accept;
+#[cfg(edge_connection)]
+pub(crate) use pump::{CopyBuffer, pump};
 #[cfg_attr(not(edge_connection), allow(unused_imports))]
 pub(crate) use responder::wait_outcome;
 pub use responder::{HttpResponder, StreamResponder, TcpResponder, WebSocketResponder};

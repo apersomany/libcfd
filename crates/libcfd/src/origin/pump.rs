@@ -43,12 +43,13 @@ where
     R: AsyncRead + Unpin + ?Sized,
     W: AsyncWrite + Unpin + ?Sized,
 {
-    let mut buffer = vec![0u8; 8192].into_boxed_slice();
+    let mut buffer = CopyBuffer::new();
     loop {
-        match source.read(&mut buffer).await {
+        match source.read(buffer.as_mut()).await {
             Ok(0) => break,
             Ok(bytes_read) => {
-                if let Err(error) = destination.write_all(&buffer[..bytes_read]).await {
+                let data = buffer.filled(bytes_read);
+                if let Err(error) = destination.write_all(data).await {
                     tracing::debug!(?direction, "pump write failed: {error}");
                     break;
                 }
@@ -60,6 +61,43 @@ where
         }
     }
     let _ = destination.close().await;
+}
+
+/// A copy buffer that starts at [`CopyBuffer::INITIAL`] bytes and doubles,
+/// up to [`CopyBuffer::MAXIMUM`], each time a read fills it. An idle or
+/// chatty stream (an event stream, a WebSocket) keeps a small buffer, and a
+/// bulk transfer moves data in large pieces with fewer wake-ups and frames.
+#[cfg_attr(not(edge_connection), allow(dead_code))]
+pub(crate) struct CopyBuffer {
+    buffer: Vec<u8>,
+}
+
+#[cfg_attr(not(edge_connection), allow(dead_code))]
+impl CopyBuffer {
+    pub(crate) const INITIAL: usize = 8 * 1024;
+    pub(crate) const MAXIMUM: usize = 64 * 1024;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            buffer: vec![0u8; Self::INITIAL],
+        }
+    }
+
+    /// The buffer to read into.
+    pub(crate) fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.buffer
+    }
+
+    /// Returns the `length` bytes just read, and grows the buffer for the
+    /// next read if this one filled it.
+    pub(crate) fn filled(&mut self, length: usize) -> &[u8] {
+        if length == self.buffer.len() && self.buffer.len() < Self::MAXIMUM {
+            let grown = (self.buffer.len() * 2).min(Self::MAXIMUM);
+            // The bytes just read keep their place at the front.
+            self.buffer.resize(grown, 0);
+        }
+        &self.buffer[..length]
+    }
 }
 
 /// Computes the RFC 6455 `Sec-WebSocket-Accept` value for a challenge key.
@@ -129,6 +167,34 @@ mod tests {
 
     /// A read half whose stream was reset, as when the edge or the origin
     /// drops a connection abruptly.
+    #[test]
+    fn copy_buffer_grows_only_when_reads_fill_it() {
+        let mut buffer = CopyBuffer::new();
+        assert_eq!(buffer.as_mut().len(), CopyBuffer::INITIAL);
+        buffer.as_mut()[0] = 7;
+        assert_eq!(buffer.filled(100), &buffer_contents(100, 7)[..]);
+        assert_eq!(buffer.as_mut().len(), CopyBuffer::INITIAL);
+        let mut length = CopyBuffer::INITIAL;
+        while length < CopyBuffer::MAXIMUM {
+            buffer.as_mut()[0] = 9;
+            assert_eq!(
+                buffer.filled(length)[0],
+                9,
+                "the bytes read must survive growing"
+            );
+            length *= 2;
+            assert_eq!(buffer.as_mut().len(), length.min(CopyBuffer::MAXIMUM));
+        }
+        buffer.filled(CopyBuffer::MAXIMUM);
+        assert_eq!(buffer.as_mut().len(), CopyBuffer::MAXIMUM);
+    }
+
+    fn buffer_contents(length: usize, first: u8) -> Vec<u8> {
+        let mut contents = vec![0u8; length];
+        contents[0] = first;
+        contents
+    }
+
     struct ResetReader;
 
     impl AsyncRead for ResetReader {

@@ -13,6 +13,7 @@ fn main() {
         "quic_quinn",
         "quic_quiche",
         "h2_any",
+        "libcfd_perf",
     ] {
         println!("cargo:rustc-check-cfg=cfg({name})");
     }

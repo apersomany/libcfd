@@ -7,6 +7,8 @@
 //! registration RPC in its body.
 
 pub(crate) mod headers;
+#[cfg(all(test, libcfd_perf, feature = "quick-tunnel"))]
+mod perf;
 mod register;
 pub(crate) mod stream;
 mod streams;
@@ -78,9 +80,7 @@ impl H2EdgeConnection {
             .await
             .map_err(|error| Error::h2(format!("tls handshake failed: {error}")))?;
 
-        let mut builder = h2::server::Builder::new();
-        builder.max_concurrent_streams(u32::MAX);
-        let connection = builder
+        let connection = server_builder()
             .handshake(tls)
             .await
             .map_err(|error| Error::h2(format!("http2 handshake failed: {error}")))?;
@@ -102,6 +102,22 @@ impl H2EdgeConnection {
     pub(crate) async fn serve(self, shared: Arc<H2Shared>) -> Result<()> {
         serve_connection(self.connection, shared).await
     }
+}
+
+/// The receive windows libcfd advertises on HTTP/2 edge connections, per
+/// stream and for the whole connection. cloudflared's Go `http2.Server`
+/// advertises 1 MiB for both; h2's default of 64 KiB limits each upload to
+/// 64 KiB per round trip to the edge.
+const RECEIVE_WINDOW: u32 = 1024 * 1024;
+
+/// libcfd's HTTP/2 server settings for edge connections.
+fn server_builder() -> h2::server::Builder {
+    let mut builder = h2::server::Builder::new();
+    builder
+        .max_concurrent_streams(u32::MAX)
+        .initial_window_size(RECEIVE_WINDOW)
+        .initial_connection_window_size(RECEIVE_WINDOW);
+    builder
 }
 
 /// Serves an HTTP/2 edge connection; see [`H2EdgeConnection::serve`].

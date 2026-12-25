@@ -286,6 +286,44 @@ fn connect_response_matches_golden_bytes() {
     assert_eq!(decoded.metadata, response.metadata);
 }
 
+#[test]
+fn connect_messages_fit_in_one_segment() {
+    // Header names and values of every length up to a few words, and an error.
+    let metadata: Vec<(String, String)> = (0..40)
+        .map(|index| {
+            (
+                format!("HttpHeader:{}", "k".repeat(index)),
+                "v".repeat(index * 3),
+            )
+        })
+        .collect();
+    let response = ConnectResponse {
+        error: "e".repeat(37),
+        metadata: metadata.clone(),
+    };
+    let request = ConnectRequest {
+        destination: format!("http://example.com/{}", "p".repeat(99)),
+        connection_type: ConnectionType::Http,
+        metadata,
+    };
+    for bytes in [
+        encode_connect_response(&response),
+        encode_connect_request(&request),
+    ] {
+        assert_eq!(
+            &bytes[..4],
+            &[0, 0, 0, 0],
+            "the message used more than one segment"
+        );
+    }
+    assert_eq!(
+        decode_connect_response_bytes(&encode_connect_response(&response))
+            .unwrap()
+            .metadata,
+        response.metadata
+    );
+}
+
 #[tokio::test]
 async fn read_message_round_trips_framed_message() {
     let (mut writer_half, reader_half) = tokio::io::duplex(4096);

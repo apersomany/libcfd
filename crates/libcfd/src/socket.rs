@@ -24,8 +24,9 @@
 //!
 //! HTTP/2 edge connections have TCP keep-alive turned on before the callback
 //! runs, so a dead network path ends the connection and libcfd reconnects.
-//! TCP sockets also have Nagle's algorithm turned off (`TCP_NODELAY`). The
-//! callback can change or turn off those settings.
+//! TCP sockets also have Nagle's algorithm turned off (`TCP_NODELAY`), and
+//! QUIC edge sockets ask for 7 MiB receive and send buffers, as cloudflared's
+//! do. The callback can change or turn off those settings.
 
 use std::io;
 use std::net::SocketAddr;
@@ -124,6 +125,8 @@ fn edge_keepalive() -> socket2::TcpKeepalive {
     keepalive
 }
 
+const EDGE_UDP_BUFFER_SIZE: usize = 7 * 1024 * 1024;
+
 /// Creates a socket for `peer`, applies libcfd's defaults, lets `configure`
 /// adjust it, and returns it in non-blocking mode.
 fn create(
@@ -147,6 +150,13 @@ fn create(
     #[cfg(feature = "h2-edge")]
     if kind == SocketKind::Tcp && purpose == SocketPurpose::Edge {
         socket.set_tcp_keepalive(&edge_keepalive())?;
+    }
+    // quic-go, which cloudflared uses, asks for 7 MiB UDP buffers so bursts
+    // of packets are not dropped before they are read. The system may grant
+    // less (Linux caps it at net.core.rmem_max and wmem_max); that is fine.
+    if kind == SocketKind::Udp && purpose == SocketPurpose::Edge {
+        let _ = socket.set_recv_buffer_size(EDGE_UDP_BUFFER_SIZE);
+        let _ = socket.set_send_buffer_size(EDGE_UDP_BUFFER_SIZE);
     }
     if let Some(configure) = configure {
         configure(&NewSocket {
