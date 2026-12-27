@@ -32,8 +32,12 @@ pub struct EdgeOptions {
     /// `"v6"` for IPv6 only; `None` or any other value (such as `"auto"`)
     /// allows both.
     pub edge_ip_version: Option<String>,
+    /// Read the system CA bundle for edge connections (default `true`).
+    /// Set to `false` to avoid filesystem access for CA files. Verification
+    /// still uses bundled roots and any certificates in `ca_certificate_pem`.
+    pub load_system_roots: bool,
     /// Extra PEM-encoded CA certificates to trust for edge connections, in
-    /// addition to the system bundle and the roots libcfd ships with.
+    /// addition to the enabled root certificates.
     ///
     /// Does not apply to [`create_quick_tunnel`](crate::create_quick_tunnel).
     pub ca_certificate_pem: Option<Vec<u8>>,
@@ -72,6 +76,7 @@ impl std::fmt::Debug for EdgeOptions {
             .field("transport", &self.transport)
             .field("region", &self.region)
             .field("edge_ip_version", &self.edge_ip_version)
+            .field("load_system_roots", &self.load_system_roots)
             .field("ca_certificate_pem", &self.ca_certificate_pem)
             .field("configuration_json", &self.configuration_json)
             .field("connect_timeout", &self.connect_timeout)
@@ -100,6 +105,7 @@ impl Default for EdgeOptions {
             transport: default_transport(),
             region: None,
             edge_ip_version: None,
+            load_system_roots: true,
             ca_certificate_pem: None,
             configuration_json: default_configuration_json().into(),
             connect_timeout: Duration::from_secs(15),

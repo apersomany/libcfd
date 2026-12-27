@@ -121,6 +121,7 @@ impl EdgeConnector {
                     result = build_connection(
                         transport,
                         edge.address,
+                        self.options.load_system_roots,
                         self.options.ca_certificate_pem.as_deref(),
                         self.options.configure_socket.as_ref(),
                         self.options.connect_timeout,
@@ -216,6 +217,7 @@ impl EdgeConnector {
 async fn build_connection(
     transport: Transport,
     edge: std::net::SocketAddr,
+    load_system_roots: bool,
     ca_certificate_pem: Option<&[u8]>,
     configure_socket: Option<&ConfigureSocket>,
     connect_timeout: std::time::Duration,
@@ -225,7 +227,12 @@ async fn build_connection(
         Transport::Quic => {
             let connection = tokio::time::timeout(
                 connect_timeout,
-                QuicConnection::connect(edge, ca_certificate_pem, configure_socket),
+                QuicConnection::connect(
+                    edge,
+                    load_system_roots,
+                    ca_certificate_pem,
+                    configure_socket,
+                ),
             )
             .await
             .map_err(|_| Error::quic("edge connection timed out"))??;
@@ -235,7 +242,12 @@ async fn build_connection(
         Transport::H2 => {
             let connection = tokio::time::timeout(
                 connect_timeout,
-                H2EdgeConnection::connect(edge, ca_certificate_pem, configure_socket),
+                H2EdgeConnection::connect(
+                    edge,
+                    load_system_roots,
+                    ca_certificate_pem,
+                    configure_socket,
+                ),
             )
             .await
             .map_err(|_| Error::h2("edge connection timed out"))??;
@@ -267,6 +279,7 @@ mod tests {
         let result = build_connection(
             transport,
             "127.0.0.1:9".parse().unwrap(),
+            true,
             None,
             Some(&configure),
             Duration::from_secs(5),

@@ -1,7 +1,7 @@
 //! TLS configuration for the quiche QUIC edge connection.
 //!
 //! quiche 0.29 uses BoringSSL via `boring`. The client context verifies the
-//! peer against the system CA PEM bundle (on Unix-like systems), the bundled
+//! peer against the optional system CA PEM bundle (on Unix-like systems), the bundled
 //! Cloudflare origin roots, and any extra CA in `ca_certificate_pem`; it does
 //! not load bundled `webpki-roots`.
 
@@ -14,13 +14,16 @@ use crate::edge::transport::roots;
 use crate::error::{Error, Result};
 
 /// Builds a `quiche::Config` for a client connection to the edge.
-pub(crate) fn client_configuration(ca_certificate_pem: Option<&[u8]>) -> Result<quiche::Config> {
+pub(crate) fn client_configuration(
+    load_system_roots: bool,
+    ca_certificate_pem: Option<&[u8]>,
+) -> Result<quiche::Config> {
     let mut builder = SslContextBuilder::new(SslMethod::tls_client())
         .map_err(|error| Error::tls(error.to_string()))?;
     builder.set_verify(SslVerifyMode::PEER);
     {
         let store = builder.cert_store_mut();
-        if let Some(system_pem) = roots::system_root_pem() {
+        if let Some(system_pem) = roots::system_root_pem(load_system_roots) {
             add_system_pem_certificates(store, &system_pem);
         }
         for certificate in X509::stack_from_pem(roots::CLOUDFLARE_ORIGIN_CA_PEM)

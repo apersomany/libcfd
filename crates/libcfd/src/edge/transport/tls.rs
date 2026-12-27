@@ -4,14 +4,15 @@
 use crate::edge::transport::roots;
 use crate::error::Result;
 
-/// Builds a `rustls::ClientConfig` trusting the system CA PEM bundle (on
+/// Builds a `rustls::ClientConfig` trusting the optional system CA PEM bundle (on
 /// Unix-like systems), bundled Cloudflare origin roots, bundled
 /// `webpki-roots`, and any extra CA.
 pub(crate) fn tls_client_configuration(
+    load_system_roots: bool,
     ca_certificate_pem: Option<&[u8]>,
 ) -> Result<rustls::ClientConfig> {
     let mut store = rustls::RootCertStore::empty();
-    if let Some(system_pem) = roots::system_root_pem() {
+    if let Some(system_pem) = roots::system_root_pem(load_system_roots) {
         add_pem_certificates(&mut store, &system_pem);
     }
     add_pem_certificates(&mut store, roots::CLOUDFLARE_ORIGIN_CA_PEM);
