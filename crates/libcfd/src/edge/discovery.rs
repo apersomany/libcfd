@@ -30,13 +30,26 @@ pub(crate) struct EdgeAddress {
     pub address: SocketAddr,
 }
 
-/// Resolves the edge addresses for a connection, preferring the regional SRV
+/// Uses pre-resolved addresses when supplied. Otherwise, prefer regional SRV
 /// records used by cloudflared and falling back to well-known hostnames.
 pub(crate) async fn discover_edges(
+    edge_addresses: &[SocketAddr],
     region: Option<&str>,
     ip_version: Option<&str>,
     configure_socket: Option<&ConfigureSocket>,
 ) -> Result<Vec<EdgeAddress>> {
+    if !edge_addresses.is_empty() {
+        let edges: Vec<_> = edge_addresses
+            .iter()
+            .filter(|address| matches_version(address.ip(), ip_version))
+            .map(|&address| EdgeAddress { address })
+            .collect();
+        if edges.is_empty() {
+            return Err(Error::edge_discovery("no usable explicit edge addresses"));
+        }
+        return Ok(edges);
+    }
+
     let service = match region {
         Some(region) if !region.is_empty() => format!("{region}-{SRV_SERVICE}"),
         _ => SRV_SERVICE.to_string(),
@@ -75,17 +88,20 @@ pub(crate) async fn discover_edges(
     Ok(edges)
 }
 
+fn matches_version(ip: IpAddr, ip_version: Option<&str>) -> bool {
+    match ip_version {
+        Some("4") | Some("v4") => ip.is_ipv4(),
+        Some("6") | Some("v6") => ip.is_ipv6(),
+        _ => true,
+    }
+}
+
 async fn resolve_host(host: &str, ip_version: Option<&str>) -> Vec<IpAddr> {
     let mut resolved = Vec::new();
     if let Ok(addresses) = tokio::net::lookup_host((host, FALLBACK_EDGE_PORT)).await {
         for address in addresses {
             let ip = address.ip();
-            let matches_version = match ip_version {
-                Some("4") | Some("v4") => ip.is_ipv4(),
-                Some("6") | Some("v6") => ip.is_ipv6(),
-                _ => true,
-            };
-            if matches_version && !resolved.contains(&ip) {
+            if matches_version(ip, ip_version) && !resolved.contains(&ip) {
                 resolved.push(ip);
             }
         }

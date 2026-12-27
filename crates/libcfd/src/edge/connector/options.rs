@@ -1,5 +1,6 @@
 //! Transport selection and connection options.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,8 +26,15 @@ pub enum Transport {
 pub struct EdgeOptions {
     /// Transport selection policy.
     pub transport: Transport,
+    /// Pre-resolved edge destinations in connection order.
+    /// An empty list (the default) uses normal, DNS edge discovery.
+    /// A nonempty list bypasses DNS, must contain at least one address
+    /// matching [`edge_ip_version`](Self::edge_ip_version), and is mutually
+    /// exclusive with [`region`](Self::region).
+    pub edge_addresses: Vec<SocketAddr>,
     /// Edge region prefix for SRV discovery (for example, `"us"`); `None`
     /// uses the default `_v2-origintunneld` SRV record.
+    /// Mutually exclusive with [`edge_addresses`](Self::edge_addresses).
     pub region: Option<String>,
     /// Preferred edge IP version: `"4"` or `"v4"` for IPv4 only, `"6"` or
     /// `"v6"` for IPv6 only; `None` or any other value (such as `"auto"`)
@@ -70,6 +78,7 @@ impl std::fmt::Debug for EdgeOptions {
         formatter
             .debug_struct("EdgeOptions")
             .field("transport", &self.transport)
+            .field("edge_addresses", &self.edge_addresses)
             .field("region", &self.region)
             .field("edge_ip_version", &self.edge_ip_version)
             .field("ca_certificate_pem", &self.ca_certificate_pem)
@@ -98,6 +107,7 @@ impl Default for EdgeOptions {
     fn default() -> Self {
         Self {
             transport: default_transport(),
+            edge_addresses: Vec::new(),
             region: None,
             edge_ip_version: None,
             ca_certificate_pem: None,

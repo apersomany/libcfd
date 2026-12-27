@@ -70,6 +70,13 @@ impl EdgeConnector {
         origin: Origin,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<()> {
+        if !self.options.edge_addresses.is_empty() && self.options.region.is_some() {
+            return Err(EdgeError::EdgeDiscovery(
+                "`edge_addresses` and `region` options are mutually exclusive".into(),
+            )
+            .into());
+        }
+
         let shutdown_flag = Arc::new(Event::new());
         tokio::pin!(shutdown);
         let tunnel = Arc::new(tunnel);
@@ -95,6 +102,7 @@ impl EdgeConnector {
             let discovery = tokio::select! {
                 _ = &mut shutdown => return Ok(()),
                 result = discover_edges(
+                    &self.options.edge_addresses,
                     region.as_deref(),
                     self.options.edge_ip_version.as_deref(),
                     self.options.configure_socket.as_ref(),
@@ -102,6 +110,8 @@ impl EdgeConnector {
             };
             let edges = match discovery {
                 Ok(edges) => edges,
+                // Retrying cannot fix an incompatible list of pre-resolved addresses.
+                Err(error) if !self.options.edge_addresses.is_empty() => return Err(error),
                 Err(error) => {
                     // Discovery failure is retryable; cloudflared keeps retrying rather than aborting.
                     tracing::warn!("edge discovery failed, retrying: {error}");

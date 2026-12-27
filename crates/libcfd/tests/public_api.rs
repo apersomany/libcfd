@@ -227,3 +227,99 @@ async fn quick_tunnel_api_socket_goes_through_configure_socket() {
         [(SocketKind::Tcp, SocketPurpose::QuickTunnelApi, address)]
     );
 }
+
+#[cfg(edge_connection)]
+fn unused_origin() -> libcfd::Origin {
+    libcfd::Origin::http(|_: libcfd::Request, respond: libcfd::HttpResponder| {
+        respond.fail("unexpected request");
+    })
+}
+
+#[cfg(edge_connection)]
+#[tokio::test]
+async fn empty_edge_addresses_allow_normal_shutdown_during_discovery() {
+    let options = libcfd::EdgeOptions::default();
+    assert!(options.edge_addresses.is_empty());
+    libcfd::EdgeConnector::new(options)
+        .run(send_check_tunnel(), unused_origin(), std::future::ready(()))
+        .await
+        .unwrap();
+}
+
+#[cfg(edge_connection)]
+#[tokio::test]
+async fn explicit_edges_with_no_matching_ip_family_fail_without_retries() {
+    let connector = libcfd::EdgeConnector::new(libcfd::EdgeOptions {
+        edge_addresses: vec!["[::1]:7844".parse().unwrap()],
+        edge_ip_version: Some("4".into()),
+        ..Default::default()
+    });
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        connector.run(send_check_tunnel(), unused_origin(), std::future::pending()),
+    )
+    .await
+    .expect("invalid addresses should fail without retries");
+    assert!(matches!(
+        result,
+        Err(libcfd::Error::Edge(libcfd::edge::Error::EdgeDiscovery(_)))
+    ));
+}
+
+#[cfg(edge_connection)]
+#[tokio::test]
+async fn explicit_edges_conflict_with_region() {
+    let connector = libcfd::EdgeConnector::new(libcfd::EdgeOptions {
+        edge_addresses: vec!["127.0.0.1:7844".parse().unwrap()],
+        region: Some("us".into()),
+        configure_socket: Some(std::sync::Arc::new(|_| {
+            Err(std::io::Error::other("refuse connection"))
+        })),
+        ..Default::default()
+    });
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        connector.run(send_check_tunnel(), unused_origin(), std::future::pending()),
+    )
+    .await
+    .expect("conflicting options should fail without retries");
+    assert!(matches!(
+        result,
+        Err(libcfd::Error::Edge(libcfd::edge::Error::EdgeDiscovery(_)))
+    ));
+}
+
+#[cfg(edge_connection)]
+#[tokio::test]
+async fn explicit_edges_skip_discovery_and_keep_matching_addresses_in_order() {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    let edges: [SocketAddr; 3] =
+        ["127.0.0.2:7844", "[::1]:7844", "127.0.0.1:7844"].map(|address| address.parse().unwrap());
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let connector = libcfd::EdgeConnector::new(libcfd::EdgeOptions {
+        edge_addresses: edges.to_vec(),
+        edge_ip_version: Some("4".into()),
+        configure_socket: Some(Arc::new(move |socket| {
+            assert_eq!(socket.purpose(), libcfd::SocketPurpose::Edge);
+            sender.send(socket.peer()).unwrap();
+            Err(std::io::Error::other("refuse connection"))
+        })),
+        backoff: std::time::Duration::ZERO,
+        ..Default::default()
+    });
+    let shutdown = async move {
+        // The second pass should reuse the same list without discovery.
+        for expected in [edges[0], edges[2], edges[0], edges[2]] {
+            assert_eq!(receiver.recv().await, Some(expected));
+        }
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        connector.run(send_check_tunnel(), unused_origin(), shutdown),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}
