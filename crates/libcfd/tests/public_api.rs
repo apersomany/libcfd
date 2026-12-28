@@ -323,3 +323,102 @@ async fn explicit_edges_skip_discovery_and_keep_matching_addresses_in_order() {
     .unwrap()
     .unwrap();
 }
+
+#[cfg(edge_connection)]
+fn bound_edge_options(
+    transport: libcfd::Transport,
+    edge: std::net::SocketAddr,
+    local: std::net::SocketAddr,
+) -> libcfd::EdgeOptions {
+    libcfd::EdgeOptions {
+        transport,
+        edge_addresses: vec![edge],
+        configure_socket: Some(std::sync::Arc::new(move |socket| {
+            socket2::SockRef::from(socket).bind(&local.into())
+        })),
+        // Longer than the test may take, so only the edge's reply can end an
+        // attempt in time.
+        connect_timeout: std::time::Duration::from_secs(60),
+        backoff: std::time::Duration::from_millis(10),
+        ..Default::default()
+    }
+}
+
+/// Runs a connector until the simulated `edge` has seen what it expects.
+#[cfg(edge_connection)]
+async fn run_until_edge_finishes(
+    options: libcfd::EdgeOptions,
+    edge: impl Future<Output = ()> + Send + 'static,
+) {
+    // quinn keeps a failed connection's socket open for about 3 seconds, and
+    // the next attempt cannot bind the same port until it closes.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        libcfd::EdgeConnector::new(options).run(send_check_tunnel(), unused_origin(), edge),
+    )
+    .await
+    .expect("the edge should see two connection attempts")
+    .unwrap();
+}
+
+#[cfg(quic_any)]
+#[tokio::test]
+async fn quic_edge_traffic_uses_the_address_bound_by_configure_socket() {
+    let edge = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let edge_address = edge.local_addr().unwrap();
+    let reserved = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let local = reserved.local_addr().unwrap();
+    drop(reserved);
+
+    let options = bound_edge_options(libcfd::Transport::Quic, edge_address, local);
+    run_until_edge_finishes(options, async move {
+        let mut packet = [0; 2048];
+        let mut first_attempt = None;
+        loop {
+            let (length, source) = edge.recv_from(&mut packet).await.unwrap();
+            assert_eq!(source, local);
+
+            // A QUIC Initial starts with flags (1 byte), version (4 bytes) and
+            // the length-prefixed destination and source connection IDs.
+            let (destination, rest) = packet[5..length].split_at(1 + usize::from(packet[5]));
+            let source_id = &rest[..1 + usize::from(rest[0])];
+            // A new destination ID means a new attempt, not a retransmission.
+            if first_attempt.get_or_insert_with(|| destination.to_vec()) != destination {
+                break;
+            }
+
+            // Version Negotiation offering only an unknown version makes the
+            // client give up, but only if the reply reaches its socket.
+            let mut reply = vec![0x80, 0, 0, 0, 0];
+            reply.extend_from_slice(source_id);
+            reply.extend_from_slice(destination);
+            reply.extend_from_slice(&[0x1a, 0x2a, 0x3a, 0x4a]);
+            edge.send_to(&reply, local).await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[cfg(h2_any)]
+#[tokio::test]
+async fn h2_edge_traffic_uses_the_address_bound_by_configure_socket() {
+    let edge = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_address = edge.local_addr().unwrap();
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let local = reserved.local_addr().unwrap();
+    drop(reserved);
+
+    let options = bound_edge_options(libcfd::Transport::H2, edge_address, local);
+    run_until_edge_finishes(options, async move {
+        for _ in 0..2 {
+            let (stream, source) = edge.accept().await.unwrap();
+            assert_eq!(source, local);
+            // Reset the connection so neither side holds the port in TIME_WAIT
+            // and the client can reconnect from it at once.
+            socket2::SockRef::from(&stream)
+                .set_linger(Some(std::time::Duration::ZERO))
+                .unwrap();
+        }
+    })
+    .await;
+}
