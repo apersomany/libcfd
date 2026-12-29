@@ -65,6 +65,7 @@ impl QuicConnection {
     /// Dials the edge over QUIC and returns once the handshake completes.
     pub(crate) async fn connect(
         peer: SocketAddr,
+        load_system_roots: bool,
         ca_certificate_pem: Option<&[u8]>,
         configure_socket: Option<&ConfigureSocket>,
     ) -> Result<QuicConnection> {
@@ -76,7 +77,7 @@ impl QuicConnection {
         socket.connect(peer).await?;
         let local = socket.local_addr()?;
 
-        let mut configuration = tls::client_configuration(ca_certificate_pem)?;
+        let mut configuration = tls::client_configuration(load_system_roots, ca_certificate_pem)?;
         configuration
             .set_application_protos(&[EDGE_ALPN])
             .map_err(|error| Error::quic(error.to_string()))?;

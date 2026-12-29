@@ -123,7 +123,7 @@ async fn connect(one_way: Option<Duration>) -> Edge {
         peer = perf_support::delayed_udp_relay(peer, one_way).await;
     }
     let accepting = async { endpoint.accept().await.unwrap().await.unwrap() };
-    let client = QuicConnection::connect(peer, Some(&ca_pem), None);
+    let client = QuicConnection::connect(peer, true, Some(&ca_pem), None);
     let (connection, client) = tokio::join!(accepting, client);
     let client = Arc::new(client.unwrap());
     tokio::spawn(async move {

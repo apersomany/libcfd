@@ -459,7 +459,7 @@ fn fin_queued_after_all_data_was_acknowledged_reaches_the_peer() {
 #[tokio::test]
 async fn quiche_sends_the_first_handshake_packet() {
     let edge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let connect = QuicConnection::connect(edge.local_addr().unwrap(), None, None);
+    let connect = QuicConnection::connect(edge.local_addr().unwrap(), true, None, None);
     let mut packet = [0; 2048];
     tokio::select! {
         result = connect => panic!("handshake ended without a peer response: {:?}", result.err()),

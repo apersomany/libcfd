@@ -129,7 +129,7 @@ Tunnel credentials redact their secrets in `Debug` output. Serialized credential
 
 Edge connections trust:
 
-- the system CA bundle, on Unix-like systems
+- the system CA bundle on Unix-like systems, unless you set `EdgeOptions::load_system_roots` to `false` to skip reading CA files
 - the Cloudflare origin root certificates bundled with libcfd
 - the Mozilla roots from `webpki-roots`, except with the quiche backend
 - any extra CA you pass in `EdgeOptions::ca_certificate_pem`

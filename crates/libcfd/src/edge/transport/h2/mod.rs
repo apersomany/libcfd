@@ -65,10 +65,11 @@ impl H2EdgeConnection {
     /// Dials the edge and completes the TLS + HTTP/2 handshakes.
     pub(crate) async fn connect(
         peer: SocketAddr,
+        load_system_roots: bool,
         ca_certificate_pem: Option<&[u8]>,
         configure_socket: Option<&ConfigureSocket>,
     ) -> Result<H2EdgeConnection> {
-        let configuration = tls::tls_client_configuration(ca_certificate_pem)?;
+        let configuration = tls::tls_client_configuration(load_system_roots, ca_certificate_pem)?;
         let connector = tokio_rustls::TlsConnector::from(Arc::new(configuration));
 
         let tcp = socket::connect_tcp(peer, SocketPurpose::Edge, configure_socket).await?;

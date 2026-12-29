@@ -54,6 +54,7 @@ impl QuicConnection {
     /// Dials the edge over QUIC and returns once the handshake completes.
     pub(crate) async fn connect(
         peer: SocketAddr,
+        load_system_roots: bool,
         ca_certificate_pem: Option<&[u8]>,
         configure_socket: Option<&ConfigureSocket>,
     ) -> Result<QuicConnection> {
@@ -64,7 +65,7 @@ impl QuicConnection {
             socket,
             Arc::new(quinn::TokioRuntime),
         )?;
-        let mut client_configuration = client_configuration(ca_certificate_pem)?;
+        let mut client_configuration = client_configuration(load_system_roots, ca_certificate_pem)?;
         client_configuration.transport_config(Arc::new(transport_configuration()));
         endpoint.set_default_client_config(client_configuration);
         let endpoint = OwnedEndpoint(endpoint);
@@ -179,10 +180,13 @@ fn transport_configuration() -> TransportConfig {
 }
 
 /// Builds a quinn client configuration using the shared rustls trust store
-/// (system CA PEM bundle, bundled Cloudflare origin roots, bundled
+/// (optional system CA PEM bundle, bundled Cloudflare origin roots, bundled
 /// `webpki-roots`, and any extra CA).
-fn client_configuration(ca_certificate_pem: Option<&[u8]>) -> Result<quinn::ClientConfig> {
-    let mut tls = tls::tls_client_configuration(ca_certificate_pem)?;
+fn client_configuration(
+    load_system_roots: bool,
+    ca_certificate_pem: Option<&[u8]>,
+) -> Result<quinn::ClientConfig> {
+    let mut tls = tls::tls_client_configuration(load_system_roots, ca_certificate_pem)?;
     tls.alpn_protocols = vec![EDGE_ALPN.to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|error| Error::quic(format!("quic tls configuration failed: {error}")))?;
