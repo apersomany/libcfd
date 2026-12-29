@@ -78,15 +78,19 @@
                 cargo = rustToolchain;
                 rustc = rustToolchain;
               };
-              nativeBuildInputs = with pkgs; [
-                rustToolchain
-                pkg-config
-                cmake
-                go
-                libclang
-                capnproto
-                gitMinimal
-              ];
+              nativeBuildInputs =
+                with pkgs;
+                [
+                  rustToolchain
+                  pkg-config
+                  cmake
+                  go
+                  capnproto
+                  gitMinimal
+                ]
+                # On macOS, libclang's unwrapped clang++ would shadow the stdenv wrapper and miss
+                # libc++; bindgen only needs LIBCLANG_PATH there.
+                ++ lib.optional pkgs.stdenv.hostPlatform.isLinux libclang;
               buildInputs = [ pkgs.openssl ] ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.glibc.dev;
               rustTarget = lib.replaceStrings [ "-" ] [ "_" ] pkgs.stdenv.hostPlatform.rust.rustcTarget;
               buildEnvironment = {
