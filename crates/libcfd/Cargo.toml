@@ -78,6 +78,7 @@ webpki-roots = { version = "1.0.10", optional = true }
 [dev-dependencies]
 fs2 = "0.4"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-pki-types = "1.15"
 serde_json = "1.0"

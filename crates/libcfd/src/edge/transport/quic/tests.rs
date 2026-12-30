@@ -9,7 +9,7 @@ use libcfd_rpc::quic::{
     ConnectRequest, ConnectionType, DATA_STREAM_PROTOCOL_SIGNATURE, PROTOCOL_V1,
     encode_connect_request,
 };
-use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::PrivateKeyDer;
 
 use super::QuicConnection;
 use super::serve::serve_requests;
@@ -17,37 +17,6 @@ use crate::edge::configuration::EdgeConfigurationHandler;
 use crate::edge::event::Event;
 use crate::origin::{Body, HttpResponder, Origin, Request, Response};
 
-/// A throwaway key and certificate for the stand-in edge, then the CA that
-/// signed it. Only these tests trust them.
-const TEST_EDGE_PEM: &[u8] = b"\
------BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHmzND4TK1pLeZBGj
-L7MEko9a8W6tT4wshP+ekpIl/PuhRANCAAQw/qOkiIVA/THeGowAJ8vw35+8s94Z
-VSw5SObaNsYkFet1Wu7L7Wkw+bc9MJsdU52j4VWYvnXWcc9ME6glh53b
------END PRIVATE KEY-----
------BEGIN CERTIFICATE-----
-MIIBpDCCAUqgAwIBAgIUSpKKs5+7ghdp1Dx3tMKRBWBvIwowCgYIKoZIzj0EAwIw
-GTEXMBUGA1UEAwwObGliY2ZkIHRlc3QgQ0EwIBcNMjYxMjI1MDAyMzQ2WhgPMjEy
-NjEyMDEwMDIzNDZaMBwxGjAYBgNVBAMMEXF1aWMuY2Z0dW5uZWwuY29tMFkwEwYH
-KoZIzj0CAQYIKoZIzj0DAQcDQgAEMP6jpIiFQP0x3hqMACfL8N+fvLPeGVUsOUjm
-2jbGJBXrdVruy+1pMPm3PTCbHVOdo+FVmL511nHPTBOoJYed26NrMGkwHAYDVR0R
-BBUwE4IRcXVpYy5jZnR1bm5lbC5jb20wCQYDVR0TBAIwADAdBgNVHQ4EFgQUJOpY
-qVzLuy4NBUCUliBEs/z12lYwHwYDVR0jBBgwFoAU6+9VKUS+i97PvHGcbbr/GUMd
-eGkwCgYIKoZIzj0EAwIDSAAwRQIhAKt7NISiCItY1IIO5u8XeoeAt/OeQnzsoTsY
-ePpCGLOFAiA4C2vMOY5kFDblE4DmWAy8y2iRdFKZN3hAtUh9IVCaNw==
------END CERTIFICATE-----
------BEGIN CERTIFICATE-----
-MIIBiTCCAS+gAwIBAgIUTgnLTjOgcYw3fyfwBxRhDd0i+aQwCgYIKoZIzj0EAwIw
-GTEXMBUGA1UEAwwObGliY2ZkIHRlc3QgQ0EwIBcNMjYxMjI1MDAyMzQ2WhgPMjEy
-NjEyMDEwMDIzNDZaMBkxFzAVBgNVBAMMDmxpYmNmZCB0ZXN0IENBMFkwEwYHKoZI
-zj0CAQYIKoZIzj0DAQcDQgAEvm8wDFsAFRQVPRSgpIyhGlKQVo+itVUaqUtq0Az6
-2rB2iqC7CKh/ZinasgFEFlx7D45WD4rWZfpbE6J99G0Bf6NTMFEwHQYDVR0OBBYE
-FOvvVSlEvovez7xxnG26/xlDHXhpMB8GA1UdIwQYMBaAFOvvVSlEvovez7xxnG26
-/xlDHXhpMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIgMOWXctC/
-/ITwSLIx/yQ54UygivVAZ+R8d3TOlWPOJ6kCIQCQbGy+8ShhI+MW0lLi5EOcOJ0q
-jsLjhHlidRIKaD5bIQ==
------END CERTIFICATE-----
-";
 const GRACE_PERIOD: Duration = Duration::from_secs(2);
 
 /// A libcfd connection serving `origin`, seen from the edge.
@@ -64,13 +33,12 @@ async fn serve(origin: Origin) -> Edge {
 }
 
 async fn serve_with(transport: quinn::TransportConfig, origin: Origin) -> Edge {
-    let certificates: Vec<_> = rustls_pki_types::CertificateDer::pem_slice_iter(TEST_EDGE_PEM)
-        .collect::<Result<_, _>>()
-        .unwrap();
-    let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(TEST_EDGE_PEM).unwrap();
+    // Made afresh for each connection, so that no private key is in the tree.
+    let edge = rcgen::generate_simple_self_signed(["quic.cftunnel.com".to_owned()]).unwrap();
+    let key = PrivateKeyDer::Pkcs8(edge.signing_key.serialize_der().into());
     let mut tls = rustls::ServerConfig::builder()
         .with_no_client_auth()
-        .with_single_cert(certificates, key)
+        .with_single_cert(vec![edge.cert.der().clone()], key)
         .unwrap();
     tls.alpn_protocols = vec![super::EDGE_ALPN.to_vec()];
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
@@ -79,10 +47,11 @@ async fn serve_with(transport: quinn::TransportConfig, origin: Origin) -> Edge {
     let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
 
     let peer = endpoint.local_addr().unwrap();
+    let trusted = edge.cert.pem();
     let accepting = async { endpoint.accept().await.unwrap().await.unwrap() };
     let (connection, connector) = tokio::join!(
         accepting,
-        QuicConnection::connect(peer, false, Some(TEST_EDGE_PEM), None)
+        QuicConnection::connect(peer, false, Some(trusted.as_bytes()), None)
     );
     let connector = Arc::new(connector.unwrap());
     let stop = Arc::new(Event::new());
