@@ -469,3 +469,34 @@ async fn quiche_sends_the_first_handshake_packet() {
         }
     }
 }
+
+/// A failed send must not take the packets after it along.
+#[tokio::test]
+async fn packets_after_a_failed_send_still_go_out() {
+    let edge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = edge.local_addr().unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.connect(address).await.unwrap();
+    // While the port is closed a packet is refused, which the socket reports
+    // on its next send.
+    drop(edge);
+    socket.send(b"refused").await.unwrap();
+    let edge = UdpSocket::bind(address).await.unwrap();
+
+    let mut buffer = vec![0u8; 3 * PACKET_SIZE];
+    for (index, slot) in buffer.chunks_mut(PACKET_SIZE).enumerate() {
+        slot[0] = u8::try_from(index).unwrap();
+    }
+    send_packets(&socket, &buffer, &[1, 1, 1]).await;
+
+    let mut received = Vec::new();
+    let mut packet = [0u8; 16];
+    while received.last() != Some(&2) {
+        let length = tokio::time::timeout(Duration::from_secs(1), edge.recv(&mut packet))
+            .await
+            .expect("the last packet was never sent")
+            .unwrap();
+        received.extend_from_slice(&packet[..length]);
+    }
+    assert!(received.ends_with(&[1, 2]), "{received:?}");
+}

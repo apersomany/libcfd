@@ -254,6 +254,21 @@ const RECEIVE_BATCH: usize = 16;
 /// fail decryption and be dropped by quiche.
 const RECEIVE_SLOT: usize = 4096;
 
+/// Sends the packets of the given lengths, one per slot of `buffer`.
+async fn send_packets(socket: &UdpSocket, buffer: &[u8], lengths: &[usize]) {
+    for (slot, &length) in buffer.chunks(PACKET_SIZE).zip(lengths) {
+        // Migration is disabled. macOS rejects send_to on connected sockets.
+        // An awaited send, not try_send: its cooperative-scheduling check lets
+        // stream tasks on this worker run between packets. Without it,
+        // downloads at a 20 ms round trip were 40% slower.
+        if let Err(error) = socket.send(&slot[..length]).await {
+            // The error is about this packet (too big for the interface) or an
+            // earlier one (refused), so the rest can still go out.
+            tracing::debug!(?error, "udp send error");
+        }
+    }
+}
+
 pub(crate) async fn drive(
     socket: Arc<UdpSocket>,
     inner: Arc<Mutex<Inner>>,
@@ -282,7 +297,7 @@ pub(crate) async fn drive(
             }
             last_keepalive = std::time::Instant::now();
         }
-        'send: loop {
+        loop {
             // Take a batch of packets under one lock, then send them without it.
             let mut batch = 0;
             {
@@ -302,17 +317,7 @@ pub(crate) async fn drive(
                     }
                 }
             }
-            for (index, &written) in lengths[..batch].iter().enumerate() {
-                let packet = &send_buffer[index * PACKET_SIZE..index * PACKET_SIZE + written];
-                // Migration is disabled. macOS rejects send_to on connected sockets.
-                // An awaited send, not try_send: its cooperative-scheduling
-                // check lets stream tasks on this worker run between packets.
-                // Without it, downloads at a 20 ms round trip were 40% slower.
-                if let Err(error) = socket.send(packet).await {
-                    tracing::debug!(?error, "udp send error");
-                    break 'send;
-                }
-            }
+            send_packets(&socket, &send_buffer, &lengths[..batch]).await;
             if batch < SEND_BATCH {
                 break;
             }
