@@ -109,6 +109,17 @@ impl Tunnel {
     }
 }
 
+/// Reads JSON `null` as the default value, as Go's `encoding/json` does. Go
+/// services write a list they never filled as `null`.
+#[cfg(any(feature = "quick-tunnel", edge_connection))]
+pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
 pub(crate) fn parse_tunnel_identifier(identifier: &str) -> Result<[u8; 16]> {
     let uuid = uuid::Uuid::parse_str(identifier).map_err(|error| {
         CrateError::invalid_tunnel_identifier(format!("{identifier:?}: {error}"))

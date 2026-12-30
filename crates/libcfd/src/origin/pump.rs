@@ -11,7 +11,8 @@ use crate::origin::stream::Stream;
 /// its own destination write side when the source ends, and the other
 /// direction keeps pumping until it ends as well. The directions run
 /// concurrently, so a destination that stops reading never stalls the other
-/// direction.
+/// direction. Once reading from or writing to the edge fails, the visitor is
+/// gone and the pump ends without waiting for the origin.
 #[cfg_attr(not(edge_connection), allow(dead_code))]
 pub(crate) async fn pump<R, W>(origin: Stream, edge_read: R, edge_write: W)
 where
@@ -22,14 +23,17 @@ where
     let mut edge_read = edge_read;
     let mut edge_write = edge_write;
     // Borrow the halves so none is dropped before both directions end.
-    futures_util::future::join(
+    let _ = futures_util::future::try_join(
         copy_until_end(&mut edge_read, &mut origin_write, Direction::EdgeToOrigin),
         copy_until_end(&mut origin_read, &mut edge_write, Direction::OriginToEdge),
     )
     .await;
 }
 
-#[derive(Debug, Clone, Copy)]
+/// The edge's side of the stream failed.
+struct EdgeFailed;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Direction {
     EdgeToOrigin,
     OriginToEdge,
@@ -38,29 +42,43 @@ enum Direction {
 /// Copies `source` into `destination` and closes `destination` when
 /// `source` ends or either side fails, as cloudflared does, so the peer
 /// behind `destination` sees the end instead of waiting forever.
-async fn copy_until_end<R, W>(source: &mut R, destination: &mut W, direction: Direction)
+async fn copy_until_end<R, W>(
+    source: &mut R,
+    destination: &mut W,
+    direction: Direction,
+) -> Result<(), EdgeFailed>
 where
     R: AsyncRead + Unpin + ?Sized,
     W: AsyncWrite + Unpin + ?Sized,
 {
     let mut buffer = CopyBuffer::new();
+    let mut edge_failed = false;
     loop {
         match source.read(buffer.as_mut()).await {
             Ok(0) => break,
             Ok(bytes_read) => {
                 let data = buffer.filled(bytes_read);
-                if let Err(error) = destination.write_all(data).await {
+                // Flush each piece: a buffered destination, such as a TLS
+                // stream whose socket is full, may hold it back otherwise.
+                let written = async {
+                    destination.write_all(data).await?;
+                    destination.flush().await
+                };
+                if let Err(error) = written.await {
                     tracing::debug!(?direction, "pump write failed: {error}");
+                    edge_failed = direction == Direction::OriginToEdge;
                     break;
                 }
             }
             Err(error) => {
                 tracing::debug!(?direction, "pump read failed: {error}");
+                edge_failed = direction == Direction::EdgeToOrigin;
                 break;
             }
         }
     }
     let _ = destination.close().await;
+    if edge_failed { Err(EdgeFailed) } else { Ok(()) }
 }
 
 /// A copy buffer that starts at [`CopyBuffer::INITIAL`] bytes and doubles,
@@ -165,6 +183,36 @@ mod tests {
         assert_eq!(received_request, banner);
     }
 
+    /// Buffered writers (a `BufWriter`, or a TLS stream whose socket is full)
+    /// hold bytes back until they are flushed.
+    #[tokio::test]
+    async fn bytes_reach_an_origin_behind_a_buffered_writer() {
+        let (mut edge_peer, edge_side) = tokio::io::duplex(64);
+        let (origin_side, mut origin_application) = tokio::io::duplex(64);
+        let (origin_read, origin_write) = tokio::io::split(origin_side);
+        let origin = Stream::new(
+            origin_read.compat(),
+            tokio::io::BufWriter::new(origin_write).compat_write(),
+        );
+        let (edge_side_read, edge_side_write) = tokio::io::split(edge_side);
+        let _pumping = tokio::spawn(pump(
+            origin,
+            edge_side_read.compat(),
+            edge_side_write.compat_write(),
+        ));
+
+        edge_peer.write_all(b"ping").await.unwrap();
+        let mut received = [0u8; 4];
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            origin_application.read_exact(&mut received),
+        )
+        .await
+        .expect("the origin never received the bytes")
+        .unwrap();
+        assert_eq!(&received, b"ping");
+    }
+
     /// A read half whose stream was reset, as when the edge or the origin
     /// drops a connection abruptly.
     #[test]
@@ -228,6 +276,77 @@ mod tests {
         .await
         .expect("pump kept the origin open after the edge reset the stream");
         origin.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn edge_reset_ends_the_stream_when_the_origin_stays_idle() {
+        // The origin neither reads, writes nor closes.
+        let (origin_side, _origin_application) = tokio::io::duplex(64);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            pump(
+                Stream::from_io(origin_side.compat()),
+                ResetReader,
+                futures_util::io::sink(),
+            ),
+        )
+        .await
+        .expect("pump waited for the origin after the edge reset the stream");
+    }
+
+    /// A write half the edge stopped, as when the visitor disconnects.
+    struct StoppedWriter;
+
+    impl AsyncWrite for StoppedWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            _buffer: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn edge_stop_ends_the_stream_when_the_origin_waits_for_its_replies_to_be_read() {
+        // Like an echo server: it reads no further until its reply is taken.
+        let (origin_side, mut origin_application) = tokio::io::duplex(64);
+        let _origin = tokio::spawn(async move {
+            let mut buffer = [0u8; 16];
+            while let Ok(length @ 1..) = origin_application.read(&mut buffer).await {
+                if origin_application
+                    .write_all(&buffer[..length])
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            pump(
+                Stream::from_io(origin_side.compat()),
+                futures_util::io::repeat(7).take(4096),
+                StoppedWriter,
+            ),
+        )
+        .await
+        .expect("pump stayed blocked after the edge stopped the stream");
     }
 
     #[tokio::test]

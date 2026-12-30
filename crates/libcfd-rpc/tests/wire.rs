@@ -124,6 +124,17 @@ fn golden_options() -> ConnectionOptions {
     }
 }
 
+#[test]
+fn connect_messages_decode_at_any_alignment() {
+    let request = golden_bytes("connect-request");
+    let response = golden_bytes("connect-response");
+    for offset in 0..8 {
+        let shifted = |message: &[u8]| [&vec![0u8; offset][..], message].concat();
+        decode_connect_request_bytes(&shifted(&request)[offset..]).unwrap();
+        decode_connect_response_bytes(&shifted(&response)[offset..]).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn tunnel_client_bootstrap_matches_golden_bytes() {
     let (client_end, mut server_end) = tokio::io::duplex(65536);

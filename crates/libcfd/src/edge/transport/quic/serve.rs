@@ -1,23 +1,26 @@
 //! Serving incoming edge streams to the origin handlers.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures_util::io::{AsyncReadExt, AsyncWriteExt};
+use futures_util::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use libcfd_rpc::quic::{
     ConnectRequest, ConnectResponse, ConnectionType, DATA_STREAM_PROTOCOL_SIGNATURE, HTTP_HOST_KEY,
     HTTP_METHOD_KEY, HTTP_STATUS_KEY, PROTOCOL_V1, RPC_STREAM_PROTOCOL_SIGNATURE,
     encode_connect_response, read_connect_request,
 };
 use libcfd_rpc::{AsyncStream, CloudflaredHandler};
+use tokio::sync::oneshot;
 
 use crate::edge::configuration::EdgeConfigurationHandler;
 use crate::edge::control::RPC_TIMEOUT;
 use crate::edge::transport::quic::{QuicConnection, QuicStream};
 use crate::error::{Error, Result};
 use crate::origin::{
-    Body, CopyBuffer, HttpResponder, Origin, Request, Response, TcpResponder, WebSocketResponder,
-    pump, wait_outcome,
+    Body, CopyBuffer, HttpResponder, Origin, Request, Response, Stream, TcpResponder,
+    WebSocketResponder, pump, wait_outcome,
 };
 
 const HEADER_KEY_PREFIX: &str = "HttpHeader:";
@@ -25,6 +28,9 @@ const HEADER_KEY_PREFIX: &str = "HttpHeader:";
 const DRAIN_LIMIT: u64 = 256 * 1024;
 /// Max time spent draining an unread request body after the handler returns.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long after the response the handler has to drop the request body for
+/// libcfd to drain the rest of it.
+const BODY_DROP_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Accepts incoming streams and dispatches each new data stream to a
 /// per-request task. The control stream (id 0) is never yielded by
@@ -86,7 +92,19 @@ pub(crate) async fn serve_requests(
     result
 }
 
-async fn serve_stream(
+pub(super) async fn serve_stream(
+    origin: &Origin,
+    configuration_handler: &EdgeConfigurationHandler,
+    stream: QuicStream,
+) -> Result<()> {
+    dispatch_stream(origin, configuration_handler, stream.clone()).await?;
+    // Closing the connection drops what the edge has not received yet, so
+    // the stream counts as in flight until it has.
+    stream.delivered().await;
+    Ok(())
+}
+
+async fn dispatch_stream(
     origin: &Origin,
     configuration_handler: &EdgeConfigurationHandler,
     mut stream: QuicStream,
@@ -125,17 +143,40 @@ async fn serve_stream(
     }
 }
 
+/// The request body handed to the HTTP handler. The drop of `_reading` tells
+/// the serve task that the handler is done with it.
+struct RequestBody {
+    stream: QuicStream,
+    _reading: oneshot::Sender<()>,
+}
+
+impl AsyncRead for RequestBody {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_read(context, buffer)
+    }
+}
+
 async fn handle_quic_http(
     origin: &Origin,
     connect: ConnectRequest,
     stream: QuicStream,
 ) -> Result<()> {
-    let request = build_request(&connect, Body::from_reader(stream.clone()))?;
+    let (reading, body_dropped) = oneshot::channel();
+    let request_body = RequestBody {
+        stream: stream.clone(),
+        _reading: reading,
+    };
+    let request = build_request(&connect, Body::from_reader(request_body))?;
 
+    let method = request.method.clone();
     let (responder, receiver) = HttpResponder::channel();
     origin.http.handle(request, responder);
-    let response = match wait_outcome(receiver).await {
-        Ok(response) => response,
+    let response = match wait_for_origin(&stream, receiver).await? {
+        Ok(response) => response.without_forbidden_body(&method),
         Err(message) => return write_stream_error(&stream, &message).await,
     };
 
@@ -153,13 +194,20 @@ async fn handle_quic_http(
     let mut body = response.body;
     if let Err(error) = write_body(&mut body, &mut response_stream).await {
         stream.cancel_write();
-        return Err(Error::edge_io(error));
+        return Err(error);
     }
     tracing::trace!(stream = stream.id(), "response sent");
 
-    // Drain unconsumed request body bytes so the edge's flow-control credit is not held forever.
     response_stream.finish();
-    drain_unread(stream).await;
+    // Drain what the handler left of the request body so the edge's
+    // flow-control credit is not held forever. A handler that still holds the
+    // body may be reading it; the stream is released when it drops the body.
+    if tokio::time::timeout(BODY_DROP_TIMEOUT, body_dropped)
+        .await
+        .is_ok()
+    {
+        drain_unread(stream).await;
+    }
     Ok(())
 }
 
@@ -174,7 +222,7 @@ async fn handle_quic_websocket(
     let request = build_request(&connect, Body::empty())?;
     let (responder, receiver) = WebSocketResponder::channel();
     websocket.connect(request, responder);
-    let connection = match wait_outcome(receiver).await {
+    let connection = match wait_for_origin(&stream, receiver).await? {
         Ok(connection) => connection,
         Err(message) => return write_stream_error(&stream, &message).await,
     };
@@ -187,8 +235,7 @@ async fn handle_quic_websocket(
     };
     write_response_preamble(&mut response_stream, &connect_response).await?;
 
-    pump(connection.origin, stream.clone(), stream.clone()).await;
-    Ok(())
+    pump_until_stopped(connection.origin, &stream).await
 }
 
 async fn handle_quic_tcp(
@@ -202,7 +249,7 @@ async fn handle_quic_tcp(
     let request = Request::tcp(&connect.destination);
     let (responder, receiver) = TcpResponder::channel();
     tcp.connect(request, responder);
-    let origin_stream = match wait_outcome(receiver).await {
+    let origin_stream = match wait_for_origin(&stream, receiver).await? {
         Ok(origin_stream) => origin_stream,
         Err(message) => return write_stream_error(&stream, &message).await,
     };
@@ -210,8 +257,7 @@ async fn handle_quic_tcp(
     let mut response_stream = stream.clone();
     write_response_preamble(&mut response_stream, &ConnectResponse::default()).await?;
 
-    pump(origin_stream, stream.clone(), stream.clone()).await;
-    Ok(())
+    pump_until_stopped(origin_stream, &stream).await
 }
 
 /// Handles edge-initiated RPC streams: the edge bootstraps the connector's
@@ -246,6 +292,32 @@ async fn serve_rpc_stream<S: AsyncStream>(
     }
 }
 
+/// Waits for the handler's outcome, or fails once the edge stops the stream,
+/// so a visitor that leaves before the origin answers does not keep the
+/// stream open for as long as the handler takes.
+async fn wait_for_origin<T>(
+    stream: &QuicStream,
+    receiver: tokio::sync::oneshot::Receiver<std::result::Result<T, String>>,
+) -> Result<std::result::Result<T, String>> {
+    tokio::select! {
+        outcome = wait_outcome(receiver) => Ok(outcome),
+        () = stream.stopped() => Err(stopped_error(stream)),
+    }
+}
+
+/// Pumps a WebSocket or TCP stream until both directions end or the edge
+/// stops the stream.
+async fn pump_until_stopped(origin: Stream, stream: &QuicStream) -> Result<()> {
+    tokio::select! {
+        () = pump(origin, stream.clone(), stream.clone()) => Ok(()),
+        () = stream.stopped() => Err(stopped_error(stream)),
+    }
+}
+
+fn stopped_error(stream: &QuicStream) -> Error {
+    Error::quic(format!("edge stopped stream {}", stream.id()))
+}
+
 async fn write_stream_error(stream: &QuicStream, message: &str) -> Result<()> {
     let mut response_stream = stream.clone();
     let connect_response = ConnectResponse {
@@ -274,19 +346,35 @@ async fn write_response_preamble(
     Ok(())
 }
 
-/// Copies a response body to the stream: a [`Body::from_bytes`] body in one
-/// write, any other body through a [`CopyBuffer`].
-async fn write_body(body: &mut Body, stream: &mut QuicStream) -> std::io::Result<()> {
+/// Copies a response body to the edge until it ends or the edge stops the
+/// stream: a [`Body::from_bytes`] body in one write, any other body through a
+/// [`CopyBuffer`]. Watching for the stop while the body is idle keeps a
+/// visitor that went away from leaving this task, and its stream, waiting on
+/// the origin.
+async fn write_body(body: &mut Body, stream: &mut QuicStream) -> Result<()> {
+    let stopped = stream.stopped();
+    tokio::pin!(stopped);
+    let identifier = stream.id();
+    let stopped_error = || Error::quic(format!("edge stopped stream {identifier}"));
     if let Some(bytes) = body.take_bytes() {
-        return stream.write_all(&bytes).await;
+        return tokio::select! {
+            written = stream.write_all(&bytes) => written.map_err(Error::edge_io),
+            () = &mut stopped => Err(stopped_error()),
+        };
     }
     let mut buffer = CopyBuffer::new();
     loop {
-        let length = body.read(buffer.as_mut()).await?;
-        if length == 0 {
+        let bytes_read = tokio::select! {
+            read = body.read(buffer.as_mut()) => read.map_err(Error::edge_io)?,
+            () = &mut stopped => return Err(stopped_error()),
+        };
+        if bytes_read == 0 {
             return Ok(());
         }
-        stream.write_all(buffer.filled(length)).await?;
+        stream
+            .write_all(buffer.filled(bytes_read))
+            .await
+            .map_err(Error::edge_io)?;
     }
 }
 
@@ -349,10 +437,7 @@ async fn drain_unread(stream: QuicStream) {
 
 /// Reads and discards what is left of a request body within the byte, read
 /// count and time limits. Returns whether the body ended within them.
-async fn drain_within_limits<R: futures_util::io::AsyncRead + Unpin>(
-    drain: &mut R,
-    timeout: Duration,
-) -> bool {
+async fn drain_within_limits<R: AsyncRead + Unpin>(drain: &mut R, timeout: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut buffer = [0u8; 8192];
     let mut total: u64 = 0;

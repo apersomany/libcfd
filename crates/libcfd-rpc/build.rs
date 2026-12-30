@@ -18,6 +18,7 @@ fn generated_names() -> [String; 3] {
 fn main() {
     println!("cargo:rerun-if-changed=schemas");
     println!("cargo:rerun-if-changed=pregenerated");
+    println!("cargo:rerun-if-env-changed=LIBCFD_UPDATE_PREGENERATED");
     let output_directory =
         PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
 

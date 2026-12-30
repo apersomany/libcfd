@@ -10,6 +10,7 @@
 //! data is currently available, `Ok((0, true))` when the peer's FIN has been
 //! consumed, and `Err(InvalidStreamState)` when the stream no longer exists.
 
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +20,7 @@ use std::task::{Context, Poll};
 use futures_util::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
 
-use super::Inner;
+use super::{FINISHED_STREAMS, Inner};
 
 #[derive(Clone)]
 pub(crate) struct QuicStream {
@@ -35,6 +36,9 @@ struct Shared {
     // EOF belongs to the stream, not one clone: request-body and drain
     // handles may observe the same receive side in succession.
     read_eof: AtomicBool,
+    /// The edge reset the stream or libcfd stopped reading it. quiche reports
+    /// a reset once and then only that no data is available, so remember it.
+    read_failed: AtomicBool,
     finished: AtomicBool,
 }
 
@@ -43,6 +47,7 @@ impl Drop for Shared {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.read_wakers.remove(&self.stream_identifier);
         guard.write_wakers.remove(&self.stream_identifier);
+        guard.stop_wakers.remove(&self.stream_identifier);
         // The control stream (id 0) is never handed to the serve loop.
         if self.stream_identifier != 0 {
             guard.accepted.remove(&self.stream_identifier);
@@ -84,6 +89,7 @@ impl QuicStream {
                 notify,
                 stream_identifier,
                 read_eof: AtomicBool::new(false),
+                read_failed: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
             }),
         }
@@ -102,10 +108,21 @@ impl QuicStream {
             let _ = guard
                 .connection
                 .stream_send(self.shared.stream_identifier, &[], true);
+            // The edge may keep its side of the control stream (id 0) open.
+            if self.shared.stream_identifier != 0 {
+                if guard.finished.len() == FINISHED_STREAMS {
+                    guard.finished.pop_front();
+                }
+                guard.finished.push_back(self.shared.stream_identifier);
+            }
         }
         drop(guard);
         self.shared.notify.notify_one();
     }
+
+    /// Does nothing: quiche does not tell when a stream's data has been
+    /// received, so closing the connection waits for that instead.
+    pub(crate) async fn delivered(&self) {}
 
     /// Resets the write side (the edge sees a stream reset instead of EOF).
     pub(crate) fn cancel_write(&self) {
@@ -130,6 +147,7 @@ impl QuicStream {
 
     /// Stops reading, releasing the flow-control window for abandoned data.
     pub(crate) fn stop_read(&self) {
+        self.shared.read_failed.store(true, Ordering::Relaxed);
         let mut guard = self.shared.inner.lock().unwrap();
         if !guard.closed {
             let _ = guard.connection.stream_shutdown(
@@ -138,8 +156,35 @@ impl QuicStream {
                 0,
             );
         }
+        let waker = guard.read_wakers.remove(&self.shared.stream_identifier);
         drop(guard);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
         self.shared.notify.notify_one();
+    }
+
+    /// Resolves once the edge stops the write side (STOP_SENDING) or the
+    /// stream or connection otherwise ends.
+    pub(crate) fn stopped(&self) -> impl Future<Output = ()> + Send + 'static {
+        let shared = self.shared.clone();
+        std::future::poll_fn(move |context| {
+            let mut guard = shared.inner.lock().unwrap();
+            if guard.closed {
+                return Poll::Ready(());
+            }
+            // quiche answers a STOP_SENDING with a reset and marks the stream
+            // writable, which the driver looks for.
+            match guard.connection.stream_capacity(shared.stream_identifier) {
+                Ok(_) => {
+                    guard
+                        .stop_wakers
+                        .insert(shared.stream_identifier, context.waker().clone());
+                    Poll::Pending
+                }
+                Err(_) => Poll::Ready(()),
+            }
+        })
     }
 }
 
@@ -170,6 +215,12 @@ impl AsyncRead for QuicStream {
         if this.shared.read_eof.load(Ordering::Relaxed) {
             return Poll::Ready(Ok(0));
         }
+        if this.shared.read_failed.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "stream was reset or stopped",
+            )));
+        }
         match guard
             .connection
             .stream_recv(this.shared.stream_identifier, buffer)
@@ -189,7 +240,10 @@ impl AsyncRead for QuicStream {
                 return Poll::Ready(Ok(bytes_read));
             }
             Err(quiche::Error::Done) | Err(quiche::Error::InvalidStreamState(_)) => {}
-            Err(error) => return Poll::Ready(Err(stream_error(error))),
+            Err(error) => {
+                this.shared.read_failed.store(true, Ordering::Relaxed);
+                return Poll::Ready(Err(stream_error(error)));
+            }
         }
         guard
             .read_wakers
@@ -230,9 +284,13 @@ impl AsyncWrite for QuicStream {
                 Err(error) => return Poll::Ready(Err(stream_error(error))),
             }
             // Wake for partial writes even if the body is larger than the peer's window.
-            let _ = guard
+            // It fails for a stream quiche already released, which stream_send only reports as blocked.
+            if let Err(error) = guard
                 .connection
-                .stream_writable(this.shared.stream_identifier, 1);
+                .stream_writable(this.shared.stream_identifier, 1)
+            {
+                return Poll::Ready(Err(stream_error(error)));
+            }
             guard
                 .write_wakers
                 .insert(this.shared.stream_identifier, context.waker().clone());

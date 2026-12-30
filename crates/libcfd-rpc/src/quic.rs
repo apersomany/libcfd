@@ -181,19 +181,15 @@ fn decode_connect_request_message<R: capnp::message::ReaderSegments>(
 
 /// Decodes a `ConnectRequest` from serialized message bytes.
 pub fn decode_connect_request_bytes(bytes: &[u8]) -> Result<ConnectRequest> {
-    let reader = capnp::serialize::read_message_from_flat_slice(
-        &mut &bytes[..],
-        capnp::message::ReaderOptions::new(),
-    )?;
+    // Reading in place would need the caller's bytes to be 8-byte aligned.
+    let reader = capnp::serialize::read_message(bytes, capnp::message::ReaderOptions::new())?;
     decode_connect_request_message(&reader)
 }
 
 /// Decodes a `ConnectResponse` from serialized message bytes.
 pub fn decode_connect_response_bytes(bytes: &[u8]) -> Result<ConnectResponse> {
-    let reader = capnp::serialize::read_message_from_flat_slice(
-        &mut &bytes[..],
-        capnp::message::ReaderOptions::new(),
-    )?;
+    // Reading in place would need the caller's bytes to be 8-byte aligned.
+    let reader = capnp::serialize::read_message(bytes, capnp::message::ReaderOptions::new())?;
     let root = reader.get_root::<metadata_protocol::connect_response::Reader>()?;
     let error = root.get_error()?.to_str()?.to_string();
     let mut metadata = Vec::new();

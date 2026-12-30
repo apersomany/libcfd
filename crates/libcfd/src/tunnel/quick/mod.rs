@@ -107,24 +107,24 @@ impl QuickTunnel {
 
 #[derive(Deserialize)]
 struct QuickTunnelResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_as_default")]
     success: bool,
     #[serde(default)]
     result: Option<QuickTunnelResult>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_as_default")]
     errors: Vec<QuickTunnelError>,
 }
 
 #[derive(Deserialize)]
 struct QuickTunnelResult {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_as_default")]
     #[serde(rename = "id")]
     identifier: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_as_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_as_default")]
     hostname: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_as_default")]
     account_tag: String,
     #[serde(default)]
     #[serde(with = "crate::tunnel::secret")]
@@ -133,9 +133,9 @@ struct QuickTunnelResult {
 
 #[derive(Debug, Deserialize)]
 struct QuickTunnelError {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_as_default")]
     code: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::null_as_default")]
     message: String,
 }
 
@@ -213,6 +213,7 @@ pub(crate) fn parse_response(body: &[u8]) -> Result<QuickTunnel> {
             "response result is missing id or hostname",
         ));
     }
+    parse_tunnel_identifier(&result.identifier)?;
     let bare_hostname = result
         .hostname
         .strip_prefix("https://")
@@ -263,6 +264,14 @@ mod tests {
     }
 
     #[test]
+    fn quick_response_accepts_null_for_unset_fields() {
+        let body = br#"{"success":true,"result":{"id":"6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f","name":null,"hostname":"random.trycloudflare.com","account_tag":"abc123","secret":"c2VjcmV0"},"errors":null}"#;
+        let tunnel = parse_response(body).unwrap();
+        assert_eq!(tunnel.name, "");
+        assert_eq!(tunnel.tunnel_secret, b"secret");
+    }
+
+    #[test]
     fn quick_response_rejects_malformed_json() {
         assert!(parse_response(b"not json").is_err());
         assert!(parse_response(b"").is_err());
@@ -281,6 +290,13 @@ mod tests {
             br#"{"success":true,"result":{"name":"","account_tag":"a","secret":"c2VjcmV0"}}"#;
         let error = parse_response(body).unwrap_err();
         assert!(error.to_string().contains("id or hostname"), "{error}");
+    }
+
+    #[test]
+    fn quick_response_rejects_an_id_that_is_not_a_uuid() {
+        let body = br#"{"success":true,"result":{"id":"tunnel-1","name":"","hostname":"random.trycloudflare.com","account_tag":"abc123","secret":"c2VjcmV0"}}"#;
+        let error = parse_response(body).unwrap_err();
+        assert!(error.to_string().contains("invalid tunnel id"), "{error}");
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! halves behind an `Arc` so multiple handles can read and write the same
 //! edge stream, mirroring how the quiche backend references streams by id.
 
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -27,7 +28,7 @@ use crate::socket::{self, ConfigureSocket, SocketPurpose};
 use super::{
     EDGE_ALPN, EDGE_SNI, KEEPALIVE_INTERVAL, MAXIMUM_CONNECTION_RECEIVE_WINDOW,
     MAXIMUM_DATAGRAM_SIZE, MAXIMUM_IDLE_TIMEOUT, MAXIMUM_INCOMING_STREAMS,
-    MAXIMUM_STREAM_RECEIVE_WINDOW,
+    MAXIMUM_INCOMING_UNIDIRECTIONAL_STREAMS, MAXIMUM_STREAM_RECEIVE_WINDOW,
 };
 
 /// A QUIC connection to the edge.
@@ -174,7 +175,7 @@ fn transport_configuration() -> TransportConfig {
         VarInt::from_u64(MAXIMUM_INCOMING_STREAMS).expect("stream count fits"),
     );
     configuration.max_concurrent_uni_streams(
-        VarInt::from_u64(MAXIMUM_INCOMING_STREAMS).expect("stream count fits"),
+        VarInt::from_u64(MAXIMUM_INCOMING_UNIDIRECTIONAL_STREAMS).expect("stream count fits"),
     );
     configuration
 }
@@ -270,10 +271,48 @@ impl QuicStream {
         }
     }
 
+    /// Waits until the edge has received everything written to a finished
+    /// stream, or no longer wants it.
+    pub(crate) async fn delivered(&self) {
+        let stopped = self
+            .halves
+            .send
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|send| send.stopped());
+        if let Some(stopped) = stopped {
+            let _ = stopped.await;
+        }
+    }
+
     /// Stops reading, releasing the flow-control window for abandoned data.
     pub(crate) fn stop_read(&self) {
         if let Some(receive) = self.halves.receive.lock().unwrap().as_mut() {
             let _ = receive.stop(VarInt::from_u32(0));
+        }
+    }
+
+    /// Resolves once the edge stops the write side (STOP_SENDING) or the
+    /// stream or connection otherwise ends before the write side finishes.
+    pub(crate) fn stopped(&self) -> impl Future<Output = ()> + Send + 'static {
+        let stopped = self
+            .halves
+            .send
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(quinn::SendStream::stopped);
+        async move {
+            match stopped {
+                // A response the edge has received whole is not a stop.
+                Some(stopped) => {
+                    if matches!(stopped.await, Ok(None)) {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                None => std::future::pending().await,
+            }
         }
     }
 }
@@ -319,5 +358,224 @@ impl AsyncWrite for QuicStream {
     fn poll_close(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.finish();
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+    use rustls::sign::CertifiedKey;
+    use rustls::{DigitallySignedStruct, SignatureScheme};
+
+    /// Serves a fixed key with a placeholder certificate; the test client
+    /// below checks neither.
+    #[derive(Debug)]
+    struct TestCertificate(Arc<CertifiedKey>);
+
+    impl rustls::server::ResolvesServerCert for TestCertificate {
+        fn resolve(&self, _hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// Accepts the in-test server; the peer exists only inside this test.
+    #[derive(Debug)]
+    struct AcceptTestServer;
+
+    impl ServerCertVerifier for AcceptTestServer {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _certificate: &CertificateDer<'_>,
+            _signature: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _certificate: &CertificateDer<'_>,
+            _signature: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![SignatureScheme::ED25519]
+        }
+    }
+
+    /// A connected (connector, edge) pair of quinn connections over loopback.
+    async fn connected_pair() -> (QuinnConnection, QuinnConnection, Endpoint, Endpoint) {
+        // PKCS#8 v1 Ed25519 key with a fixed seed.
+        let mut key = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        key.extend_from_slice(&[7u8; 32]);
+        let signing_key =
+            rustls::crypto::ring::sign::any_eddsa_type(&PrivatePkcs8KeyDer::from(key)).unwrap();
+        let certified = CertifiedKey::new(vec![CertificateDer::from(vec![0u8])], signing_key);
+        let mut server_tls =
+            rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(TestCertificate(Arc::new(certified))));
+        server_tls.alpn_protocols = vec![EDGE_ALPN.to_vec()];
+        let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap();
+        let edge_endpoint = Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(server_crypto)),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+
+        let mut client_tls =
+            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptTestServer))
+                .with_no_client_auth();
+        client_tls.alpn_protocols = vec![EDGE_ALPN.to_vec()];
+        let client_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
+        let mut connector_endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut client_configuration = quinn::ClientConfig::new(Arc::new(client_crypto));
+        client_configuration.transport_config(Arc::new(transport_configuration()));
+        connector_endpoint.set_default_client_config(client_configuration);
+
+        let connecting = connector_endpoint
+            .connect(edge_endpoint.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let (connector, edge) = tokio::join!(connecting, async {
+            edge_endpoint.accept().await.unwrap().await
+        });
+        (
+            connector.unwrap(),
+            edge.unwrap(),
+            connector_endpoint,
+            edge_endpoint,
+        )
+    }
+
+    /// A response body that never produces data, like an idle event stream.
+    struct IdleBody;
+
+    impl AsyncRead for IdleBody {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            _buffer: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn quinn_http_stream_ends_when_edge_stops_an_idle_response_body() {
+        use crate::origin::{Body, HttpResponder, Origin, Request, Response};
+        use libcfd_rpc::quic::{
+            ConnectRequest, ConnectionType, DATA_STREAM_PROTOCOL_SIGNATURE, PROTOCOL_V1,
+            encode_connect_request,
+        };
+
+        let (connector, edge, _connector_endpoint, _edge_endpoint) = connected_pair().await;
+        let origin = Origin::http(|_: Request, respond: HttpResponder| {
+            respond.send(Response::new(
+                http::StatusCode::OK,
+                http::HeaderMap::new(),
+                Body::from_reader(IdleBody),
+            ));
+        });
+        let serving = tokio::spawn(async move {
+            let (send, receive) = connector.accept_bi().await.unwrap();
+            let configuration_handler =
+                crate::edge::configuration::EdgeConfigurationHandler::new(None);
+            let stream = QuicStream::new(Some(send), Some(receive));
+            super::super::serve::serve_stream(&origin, &configuration_handler, stream).await
+        });
+
+        let (mut send, mut receive) = edge.open_bi().await.unwrap();
+        let mut request = DATA_STREAM_PROTOCOL_SIGNATURE.to_vec();
+        request.extend_from_slice(PROTOCOL_V1);
+        request.extend(encode_connect_request(&ConnectRequest {
+            destination: "http://localhost/events".into(),
+            connection_type: ConnectionType::Http,
+            metadata: vec![("HttpMethod".into(), "GET".into())],
+        }));
+        send.write_all(&request).await.unwrap();
+        send.finish().unwrap();
+        // The response head reaches the edge; the body stays idle.
+        let mut buffer = [0u8; 4096];
+        let head = tokio::time::timeout(Duration::from_secs(2), receive.read(&mut buffer))
+            .await
+            .expect("the edge must receive the response head")
+            .unwrap();
+        assert!(head.is_some_and(|length| length > 0));
+
+        // The visitor goes away: the edge stops the response.
+        receive.stop(VarInt::from_u32(0)).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(2), serving).await;
+        assert!(
+            ended.is_ok(),
+            "the stream task kept waiting on the origin body after the edge stopped the stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn quinn_http_stream_ends_when_edge_stops_it_before_the_response() {
+        use crate::origin::{HttpResponder, Origin, Request};
+        use libcfd_rpc::quic::{
+            ConnectRequest, ConnectionType, DATA_STREAM_PROTOCOL_SIGNATURE, PROTOCOL_V1,
+            encode_connect_request,
+        };
+
+        let (connector, edge, _connector_endpoint, _edge_endpoint) = connected_pair().await;
+        let (kept_tx, kept) = std::sync::mpsc::channel();
+        let origin = Origin::http(move |_: Request, respond: HttpResponder| {
+            // A long poll: the handler holds its responder.
+            kept_tx.send(respond).unwrap();
+        });
+        let serving = tokio::spawn(async move {
+            let (send, receive) = connector.accept_bi().await.unwrap();
+            let configuration_handler =
+                crate::edge::configuration::EdgeConfigurationHandler::new(None);
+            let stream = QuicStream::new(Some(send), Some(receive));
+            super::super::serve::serve_stream(&origin, &configuration_handler, stream).await
+        });
+
+        let (mut send, mut receive) = edge.open_bi().await.unwrap();
+        let mut request = DATA_STREAM_PROTOCOL_SIGNATURE.to_vec();
+        request.extend_from_slice(PROTOCOL_V1);
+        request.extend(encode_connect_request(&ConnectRequest {
+            destination: "http://localhost/events".into(),
+            connection_type: ConnectionType::Http,
+            metadata: vec![("HttpMethod".into(), "GET".into())],
+        }));
+        send.write_all(&request).await.unwrap();
+        send.finish().unwrap();
+        let _responder =
+            tokio::task::spawn_blocking(move || kept.recv_timeout(Duration::from_secs(2)).unwrap())
+                .await
+                .unwrap();
+
+        // The visitor goes away: the edge stops the response.
+        receive.stop(VarInt::from_u32(0)).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(2), serving).await;
+        assert!(
+            ended.is_ok(),
+            "the stream task kept waiting for the handler after the edge stopped the stream"
+        );
     }
 }

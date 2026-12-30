@@ -155,9 +155,35 @@ pub(crate) async fn drain_receive_stream(receive: &mut RecvStream, maximum_time:
     }
 }
 
+/// Answers the request and drains the part of its body that the handler did
+/// not read, as soon as the handler drops it. Unread data counts against the
+/// connection's receive window, which all streams share, so data left until a
+/// long response ends would hold up every other upload.
+pub(crate) async fn answer_and_drain(
+    answer: impl Future<Output = crate::error::Result<()>>,
+    mut unread_body: oneshot::Receiver<RecvStream>,
+) -> crate::error::Result<()> {
+    tokio::pin!(answer);
+    tokio::select! {
+        result = &mut answer => {
+            result?;
+            drain_unread_body(unread_body).await;
+            Ok(())
+        }
+        unread = &mut unread_body => {
+            let drain = async {
+                if let Ok(mut receive) = unread {
+                    drain_receive_stream(&mut receive, MAXIMUM_DRAIN_TIME).await;
+                }
+            };
+            tokio::join!(answer, drain).0
+        }
+    }
+}
+
 /// Waits briefly for the handler to drop an unread request stream and drains
 /// its remaining body inside the caller's task.
-pub(crate) async fn drain_unread_body(unread_body: oneshot::Receiver<RecvStream>) {
+async fn drain_unread_body(unread_body: oneshot::Receiver<RecvStream>) {
     let Ok(Ok(mut receive)) = tokio::time::timeout(DRAIN_READ_TIMEOUT, unread_body).await else {
         return;
     };
@@ -237,9 +263,12 @@ impl AsyncWrite for SendStreamWriter {
         if buffer.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if self.send.capacity() == 0 {
+        // The edge can shrink the window after `poll_capacity` returns, so check
+        // again: `Ok(0)` would tell the caller that the stream is broken.
+        let mut capacity = self.send.capacity();
+        while capacity == 0 {
             self.send.reserve_capacity(buffer.len());
-            match Pin::new(&mut self.send).poll_capacity(context) {
+            match self.send.poll_capacity(context) {
                 Poll::Ready(Some(Ok(_))) => {}
                 Poll::Ready(None) => {
                     return Poll::Ready(Err(io::Error::new(
@@ -252,8 +281,9 @@ impl AsyncWrite for SendStreamWriter {
                 }
                 Poll::Pending => return Poll::Pending,
             }
+            capacity = self.send.capacity();
         }
-        let bytes_to_write = std::cmp::min(buffer.len(), self.send.capacity());
+        let bytes_to_write = std::cmp::min(buffer.len(), capacity);
         match self
             .send
             .send_data(Bytes::copy_from_slice(&buffer[..bytes_to_write]), false)
@@ -366,6 +396,57 @@ mod tests {
             .await
             .expect("a slowly sent body kept the drain running")
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn writes_survive_the_edge_shrinking_the_window() {
+        use futures_util::AsyncWriteExt as _;
+
+        const STREAMS: usize = 32;
+        const BODY_BYTES: usize = 8 * 1024 * 1024;
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let writing = tokio::spawn(async move {
+            let mut server = h2::server::handshake(server_stream).await.unwrap();
+            let mut writers = tokio::task::JoinSet::new();
+            for _ in 0..STREAMS {
+                let (_request, mut respond) = server.accept().await.unwrap().unwrap();
+                writers.spawn(async move {
+                    let send = respond.send_response(http::Response::new(()), false);
+                    let mut writer = SendStreamWriter::new(send.unwrap());
+                    writer.write_all(&vec![0u8; BODY_BYTES]).await?;
+                    writer.close().await
+                });
+            }
+            tokio::spawn(async move { while server.accept().await.is_some() {} });
+            writers.join_all().await
+        });
+
+        let (mut client, mut connection) = h2::client::handshake(client_stream).await.unwrap();
+        tokio::spawn(async move {
+            // The edge keeps changing SETTINGS_INITIAL_WINDOW_SIZE.
+            for size in [0, 16_384].into_iter().cycle() {
+                let _ = connection.set_initial_window_size(size);
+                tokio::select! {
+                    _ = &mut connection => break,
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+        });
+        let mut readers = tokio::task::JoinSet::new();
+        for _ in 0..STREAMS {
+            let request = http::Request::get("http://example.com/").body(()).unwrap();
+            let (response, _send) = client.send_request(request, true).unwrap();
+            readers.spawn(async move {
+                let mut body = response.await.unwrap().into_body();
+                while let Some(Ok(chunk)) = body.data().await {
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                }
+            });
+        }
+        readers.join_all().await;
+        for result in writing.await.unwrap() {
+            result.expect("a write failed");
+        }
     }
 
     #[tokio::test]

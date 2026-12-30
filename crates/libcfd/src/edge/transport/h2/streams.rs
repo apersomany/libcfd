@@ -22,7 +22,7 @@ use super::headers::{
     INTERNAL_UPGRADE_HEADER, RESPONSE_METADATA_CLOUDFLARED, RESPONSE_METADATA_HEADER,
     encode_response_headers,
 };
-use super::stream::{ReceiveStreamReader, SendStreamWriter, drain_unread_body};
+use super::stream::{ReceiveStreamReader, SendStreamWriter, answer_and_drain};
 use super::websocket_accept;
 
 pub(crate) async fn handle_stream(
@@ -41,23 +41,43 @@ pub(crate) async fn handle_stream(
 
 async fn handle_h2_http(
     request: http::Request<RecvStream>,
-    respond: SendResponse<Bytes>,
+    mut respond: SendResponse<Bytes>,
     shared: Arc<H2Shared>,
 ) -> Result<()> {
     let (parts, body) = request.into_parts();
     let mut headers = parts.headers;
     headers.remove(INTERNAL_UPGRADE_HEADER);
     insert_host_header(&mut headers, &parts.uri);
+    let method = parts.method.clone();
     let (reader, unread_body) = ReceiveStreamReader::with_unread_return(body);
     let request = Request::new(parts.method, parts.uri, headers, Body::from_reader(reader));
     let (responder, receiver) = HttpResponder::channel();
     shared.origin.http.handle(request, responder);
-    match wait_outcome(receiver).await {
-        Ok(response) => write_h2_response(respond, response).await?,
-        Err(message) => write_h2_error(respond, &message)?,
+    let answer = async move {
+        match wait_for_origin(receiver, &mut respond).await? {
+            Ok(response) => {
+                write_h2_response(respond, response.without_forbidden_body(&method)).await
+            }
+            Err(message) => write_h2_error(respond, &message),
+        }
+    };
+    answer_and_drain(answer, unread_body).await
+}
+
+/// Waits for the origin handler's outcome. Fails once the edge resets the
+/// stream, so a request whose visitor left does not keep its task until a slow
+/// handler answers.
+async fn wait_for_origin<T>(
+    receiver: tokio::sync::oneshot::Receiver<std::result::Result<T, String>>,
+    respond: &mut SendResponse<Bytes>,
+) -> Result<std::result::Result<T, String>> {
+    tokio::select! {
+        outcome = wait_outcome(receiver) => Ok(outcome),
+        reset = std::future::poll_fn(|context| respond.poll_reset(context)) => {
+            let reason = reset.map_err(|error| Error::h2(error.to_string()))?;
+            Err(Error::h2(format!("edge reset the stream: {reason}")))
+        }
     }
-    drain_unread_body(unread_body).await;
-    Ok(())
 }
 
 async fn handle_h2_websocket(
@@ -75,7 +95,7 @@ async fn handle_h2_websocket(
     let request = Request::new(parts.method, parts.uri, headers, Body::empty());
     let (responder, receiver) = WebSocketResponder::channel();
     websocket.connect(request, responder);
-    let connection = match wait_outcome(receiver).await {
+    let connection = match wait_for_origin(receiver, &mut respond).await? {
         Ok(connection) => connection,
         Err(message) => return write_h2_error(respond, &message),
     };
@@ -102,7 +122,7 @@ async fn handle_h2_tcp(
     let request = Request::tcp(&host);
     let (responder, receiver) = TcpResponder::channel();
     tcp.connect(request, responder);
-    let origin_stream = match wait_outcome(receiver).await {
+    let origin_stream = match wait_for_origin(receiver, &mut respond).await? {
         Ok(origin_stream) => origin_stream,
         Err(message) => return write_h2_error(respond, &message),
     };
@@ -299,6 +319,8 @@ fn request_host(parts: &http::request::Parts) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "quick-tunnel")]
+    use std::time::Duration;
 
     #[cfg(feature = "quick-tunnel")]
     #[tokio::test]
@@ -336,6 +358,78 @@ mod tests {
             String::from_utf8(reply).unwrap(),
             r#"{"lastAppliedVersion":2,"err":null}"#
         );
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn unread_body_does_not_hold_up_other_uploads_during_a_long_response() {
+        use super::super::test_support;
+
+        /// Uploads `length` bytes and returns the response once they are sent.
+        async fn upload(
+            client: h2::client::SendRequest<Bytes>,
+            path: &str,
+            length: usize,
+        ) -> h2::client::ResponseFuture {
+            let request = http::Request::post(format!("http://localhost{path}"))
+                .body(())
+                .unwrap();
+            let (response, mut send) = client
+                .ready()
+                .await
+                .unwrap()
+                .send_request(request, false)
+                .unwrap();
+            let mut data = Bytes::from(vec![0; length]);
+            while !data.is_empty() {
+                send.reserve_capacity(data.len());
+                let capacity = std::future::poll_fn(|context| send.poll_capacity(context)).await;
+                let chunk = data.split_to(capacity.unwrap().unwrap().min(data.len()));
+                send.send_data(chunk, data.is_empty()).unwrap();
+            }
+            response
+        }
+
+        let (mut server, client) = test_support::pair().await;
+        let shared = test_support::shared(crate::origin::Origin::http(
+            |mut request: Request, respond: HttpResponder| {
+                let respond_with = |respond: HttpResponder, body| {
+                    respond.send(Response::new(
+                        http::StatusCode::OK,
+                        http::HeaderMap::new(),
+                        body,
+                    ));
+                };
+                if request.uri.path() == "/events" {
+                    // Ignores the body and answers with an event stream that stays open.
+                    drop(request);
+                    let (reader, writer) = tokio::io::duplex(64);
+                    std::mem::forget(writer);
+                    let reader = tokio_util::compat::TokioAsyncReadCompatExt::compat(reader);
+                    respond_with(respond, Body::from_reader(reader));
+                } else {
+                    tokio::spawn(async move {
+                        request.body.collect().await.unwrap();
+                        respond_with(respond, Body::empty());
+                    });
+                }
+            },
+        ));
+        tokio::spawn(async move {
+            while let Some(Ok((request, respond))) = server.accept().await {
+                tokio::spawn(handle_stream(request, respond, shared.clone()));
+            }
+        });
+
+        // h2's default window, for each stream and for the connection.
+        const WINDOW: usize = 65_535;
+        let events = upload(client.clone(), "/events", WINDOW).await;
+        let _events = events.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            upload(client, "/upload", 1).await.await.unwrap();
+        })
+        .await
+        .expect("an unread request body held the connection's window");
     }
 
     #[cfg(feature = "quick-tunnel")]
@@ -496,6 +590,65 @@ mod tests {
         let body = test_support::read_body(response.into_body()).await.unwrap();
         driver.abort();
         assert!(body.is_empty(), "the handler's message reached the visitor");
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn http_stream_ends_when_edge_resets_before_the_response() {
+        use super::super::test_support;
+
+        let (mut server, mut client) = test_support::pair().await;
+        // The handler keeps the responder and never answers, like a long poll.
+        let (responder_tx, _responder_rx) = std::sync::mpsc::channel();
+        let shared = test_support::shared(crate::origin::Origin::http(
+            move |_: Request, respond: HttpResponder| responder_tx.send(respond).unwrap(),
+        ));
+        let request = http::Request::get("http://localhost/poll")
+            .body(())
+            .unwrap();
+        let (_response, mut send) = client.send_request(request, false).unwrap();
+        let (request, respond) = server.accept().await.unwrap().unwrap();
+        let handling = tokio::spawn(handle_stream(request, respond, shared));
+        tokio::spawn(async move { while server.accept().await.is_some() {} });
+        send.send_reset(h2::Reason::CANCEL);
+        tokio::time::timeout(std::time::Duration::from_secs(2), handling)
+            .await
+            .expect("the stream task kept waiting for the handler after the reset")
+            .unwrap()
+            .unwrap_err();
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn head_response_is_sent_without_its_body() {
+        use super::super::test_support;
+
+        let (mut server, mut client) = test_support::pair().await;
+        let shared = test_support::shared(crate::origin::Origin::http(
+            |_: Request, respond: HttpResponder| {
+                let mut headers = http::HeaderMap::new();
+                headers.insert(http::header::CONTENT_LENGTH, 5.into());
+                respond.send(Response::new(
+                    http::StatusCode::OK,
+                    headers,
+                    Body::from_bytes(b"hello".to_vec()),
+                ));
+            },
+        ));
+        let request = http::Request::head("http://app.example.com/")
+            .body(())
+            .unwrap();
+        let (response, _send) = client.send_request(request, true).unwrap();
+        let (request, respond) = server.accept().await.unwrap().unwrap();
+        handle_stream(request, respond, shared).await.unwrap();
+        let driver = tokio::spawn(async move {
+            std::future::poll_fn(|context| server.poll_closed(context)).await
+        });
+        let response = response.await.unwrap();
+        assert_eq!(response.headers()[http::header::CONTENT_LENGTH], "5");
+        let body = test_support::read_body(response.into_body()).await;
+        driver.abort();
+        assert!(body.expect("the edge rejected the response").is_empty());
     }
 
     #[test]

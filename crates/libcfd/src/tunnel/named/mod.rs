@@ -2,12 +2,11 @@
 
 use std::path::Path;
 
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 
-use super::parse_tunnel_identifier;
+use super::{parse_tunnel_identifier, secret};
 
 /// Named tunnel identity loaded from a credentials file or connector token.
 ///
@@ -64,29 +63,25 @@ impl NamedTunnel {
     /// Expects the standard-base64 JSON payload shown for
     /// `cloudflared tunnel run --token`, with keys `a` (account tag), `s`
     /// (base64 secret), `t` (tunnel id), and an optional `e` endpoint
-    /// (matching cloudflared's `connection.TunnelToken`). `Debug` redacts the
-    /// registration secret; raw fields and serialization still contain it.
+    /// (matching cloudflared's `connection.TunnelToken`). Line breaks in the
+    /// token, such as the one that ends a token file, are ignored. `Debug`
+    /// redacts the registration secret; raw fields and serialization still
+    /// contain it.
     ///
     /// # Errors
     ///
     /// Returns an error if the token or embedded secret is invalid base64,
     /// the payload is invalid JSON, or required fields are missing or malformed.
     pub fn from_token(token: &str) -> Result<NamedTunnel> {
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(token)
-            .map_err(|error| {
-                Error::named_tunnel_credentials(format!("token is not valid base64: {error}"))
-            })?;
+        let raw = secret::decode(token).map_err(|error| {
+            Error::named_tunnel_credentials(format!("token is not valid base64: {error}"))
+        })?;
         let payload: TokenPayload = serde_json::from_slice(&raw).map_err(|error| {
             Error::named_tunnel_credentials(format!("token payload is not valid JSON: {error}"))
         })?;
-        let secret = base64::engine::general_purpose::STANDARD
-            .decode(&payload.secret)
-            .map_err(|error| {
-                Error::named_tunnel_credentials(format!(
-                    "token secret is not valid base64: {error}"
-                ))
-            })?;
+        let secret = secret::decode(&payload.secret).map_err(|error| {
+            Error::named_tunnel_credentials(format!("token secret is not valid base64: {error}"))
+        })?;
         let tunnel = NamedTunnel {
             account_tag: payload.account_tag,
             tunnel_secret: secret,
@@ -127,6 +122,8 @@ struct TokenPayload {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+
     use super::*;
 
     #[test]
@@ -179,6 +176,24 @@ mod tests {
         assert_eq!(tunnel.account_tag, "abc123");
         assert_eq!(tunnel.tunnel_secret, b"top-secret");
         assert_eq!(tunnel.endpoint, None);
+    }
+
+    /// A token read from a file usually ends with a line break, which Go's
+    /// base64 decoder skips.
+    #[test]
+    fn named_tunnel_token_may_contain_line_breaks() {
+        let payload =
+            br#"{"a":"abc123","s":"dG9wLXNlY3JldA==","t":"550e8400-e29b-41d4-a716-446655440000"}"#;
+        let token = base64::engine::general_purpose::STANDARD.encode(payload);
+        let (first, second) = token.split_at(40);
+        for token in [
+            format!("{token}\n"),
+            format!("{token}\r\n"),
+            format!("{first}\n{second}"),
+        ] {
+            let tunnel = NamedTunnel::from_token(&token).unwrap();
+            assert_eq!(tunnel.tunnel_secret, b"top-secret");
+        }
     }
 
     #[test]

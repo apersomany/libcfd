@@ -3,7 +3,7 @@
 mod stream;
 mod tls;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Waker;
@@ -18,7 +18,8 @@ use crate::socket::{self, ConfigureSocket, SocketPurpose};
 use super::{
     CONNECTION_RECEIVE_WINDOW, EDGE_ALPN, EDGE_SNI, KEEPALIVE_INTERVAL,
     MAXIMUM_CONNECTION_RECEIVE_WINDOW, MAXIMUM_DATAGRAM_SIZE, MAXIMUM_IDLE_TIMEOUT,
-    MAXIMUM_INCOMING_STREAMS, MAXIMUM_STREAM_RECEIVE_WINDOW, STREAM_RECEIVE_WINDOW,
+    MAXIMUM_INCOMING_STREAMS, MAXIMUM_INCOMING_UNIDIRECTIONAL_STREAMS,
+    MAXIMUM_STREAM_RECEIVE_WINDOW, STREAM_RECEIVE_WINDOW,
 };
 
 pub(crate) use stream::QuicStream;
@@ -27,9 +28,15 @@ pub(crate) struct Inner {
     pub(crate) connection: quiche::Connection,
     pub(crate) read_wakers: HashMap<u64, Waker>,
     pub(crate) write_wakers: HashMap<u64, Waker>,
+    /// Tasks waiting for the edge to stop a stream. Woken only by a stop:
+    /// quiche lists every idle stream as writable, so waking them like
+    /// writers would wake every open stream on each packet.
+    pub(crate) stop_wakers: HashMap<u64, Waker>,
     /// Streams handed to the serve loop and still held; the control stream
     /// (id 0) is served by the RPC client, not the request path.
     pub(crate) accepted: HashSet<u64>,
+    /// The streams finished last, whose data the edge may still be missing.
+    pub(crate) finished: VecDeque<u64>,
     pub(crate) established: bool,
     pub(crate) closed: bool,
     pub(crate) timed_out: bool,
@@ -77,26 +84,7 @@ impl QuicConnection {
         socket.connect(peer).await?;
         let local = socket.local_addr()?;
 
-        let mut configuration = tls::client_configuration(load_system_roots, ca_certificate_pem)?;
-        configuration
-            .set_application_protos(&[EDGE_ALPN])
-            .map_err(|error| Error::quic(error.to_string()))?;
-        configuration.set_max_idle_timeout(
-            u64::try_from(MAXIMUM_IDLE_TIMEOUT.as_millis()).expect("idle timeout fits"),
-        );
-        configuration.set_max_recv_udp_payload_size(usize::from(MAXIMUM_DATAGRAM_SIZE));
-        configuration.set_max_send_udp_payload_size(usize::from(MAXIMUM_DATAGRAM_SIZE));
-        configuration.set_initial_max_data(CONNECTION_RECEIVE_WINDOW);
-        configuration.set_initial_max_stream_data_bidi_local(STREAM_RECEIVE_WINDOW);
-        configuration.set_initial_max_stream_data_bidi_remote(STREAM_RECEIVE_WINDOW);
-        configuration.set_initial_max_stream_data_uni(STREAM_RECEIVE_WINDOW);
-        // quiche grows the windows as they fill; cap them where cloudflared does.
-        configuration.set_max_stream_window(MAXIMUM_STREAM_RECEIVE_WINDOW);
-        configuration.set_max_connection_window(MAXIMUM_CONNECTION_RECEIVE_WINDOW);
-        configuration.set_initial_max_streams_bidi(MAXIMUM_INCOMING_STREAMS);
-        configuration.set_initial_max_streams_uni(MAXIMUM_INCOMING_STREAMS);
-        configuration.set_disable_active_migration(true);
-
+        let mut configuration = client_configuration(load_system_roots, ca_certificate_pem)?;
         let mut source_connection_id = [0u8; quiche::MAX_CONN_ID_LEN];
         boring::rand::rand_bytes(&mut source_connection_id)
             .map_err(|error| Error::tls(error.to_string()))?;
@@ -115,7 +103,9 @@ impl QuicConnection {
             connection,
             read_wakers: HashMap::new(),
             write_wakers: HashMap::new(),
+            stop_wakers: HashMap::new(),
             accepted: HashSet::from([0]),
+            finished: VecDeque::new(),
             established: false,
             closed: false,
             timed_out: false,
@@ -207,9 +197,12 @@ impl QuicConnection {
         self.inner.lock().unwrap().timed_out
     }
 
-    /// Closes the connection and waits up to `grace_period` for the driver
+    /// Lets the edge receive what finished streams still have in flight, then
+    /// closes the connection and waits up to `grace_period` for the driver
     /// task to flush and exit, aborting it if the timeout expires.
     pub(crate) async fn close_and_wait(&mut self, grace_period: Duration) {
+        let limit = grace_period.min(DELIVERY_TIMEOUT);
+        let _ = tokio::time::timeout(limit, self.finished_streams_delivered()).await;
         self.close();
         if tokio::time::timeout(grace_period, &mut self.driver)
             .await
@@ -217,6 +210,27 @@ impl QuicConnection {
         {
             self.driver.abort();
             let _ = (&mut self.driver).await;
+        }
+    }
+
+    /// quiche drops a stream once the edge has received all of it and ended
+    /// its own side, but does not signal it, so this checks at an interval.
+    async fn finished_streams_delivered(&self) {
+        loop {
+            {
+                let mut guard = self.inner.lock().unwrap();
+                let Inner {
+                    connection,
+                    finished,
+                    closed,
+                    ..
+                } = &mut *guard;
+                finished.retain(|identifier| connection.stream_capacity(*identifier).is_ok());
+                if *closed || finished.is_empty() {
+                    return;
+                }
+            }
+            tokio::time::sleep(DELIVERY_CHECK_INTERVAL).await;
         }
     }
 
@@ -235,14 +249,82 @@ impl QuicConnection {
         for waker in guard.write_wakers.values() {
             waker.wake_by_ref();
         }
+        for waker in guard.stop_wakers.values() {
+            waker.wake_by_ref();
+        }
         guard.read_wakers.clear();
         guard.write_wakers.clear();
+        guard.stop_wakers.clear();
         self.notify.notify_one();
         let current = *self.sequence_tx.borrow();
         let _ = self.sequence_tx.send(current.wrapping_add(1));
     }
 }
 
+/// The TLS and transport settings of an edge connection.
+fn client_configuration(
+    load_system_roots: bool,
+    ca_certificate_pem: Option<&[u8]>,
+) -> Result<quiche::Config> {
+    let mut configuration = tls::client_configuration(load_system_roots, ca_certificate_pem)?;
+    configuration
+        .set_application_protos(&[EDGE_ALPN])
+        .map_err(|error| Error::quic(error.to_string()))?;
+    configuration.set_max_idle_timeout(
+        u64::try_from(MAXIMUM_IDLE_TIMEOUT.as_millis()).expect("idle timeout fits"),
+    );
+    configuration.set_max_recv_udp_payload_size(usize::from(MAXIMUM_DATAGRAM_SIZE));
+    configuration.set_max_send_udp_payload_size(usize::from(MAXIMUM_DATAGRAM_SIZE));
+    // Start at 1200 bytes and probe up to the size above. quiche never goes
+    // back to smaller packets, so on a path that drops larger ones (a VPN
+    // with a 1280-byte MTU) every full packet would otherwise be lost.
+    configuration.discover_pmtu(true);
+    configuration.set_initial_max_data(CONNECTION_RECEIVE_WINDOW);
+    configuration.set_initial_max_stream_data_bidi_local(STREAM_RECEIVE_WINDOW);
+    configuration.set_initial_max_stream_data_bidi_remote(STREAM_RECEIVE_WINDOW);
+    configuration.set_initial_max_stream_data_uni(STREAM_RECEIVE_WINDOW);
+    // quiche grows the windows as they fill; cap them where cloudflared does.
+    configuration.set_max_stream_window(MAXIMUM_STREAM_RECEIVE_WINDOW);
+    configuration.set_max_connection_window(MAXIMUM_CONNECTION_RECEIVE_WINDOW);
+    configuration.set_initial_max_streams_bidi(MAXIMUM_INCOMING_STREAMS);
+    configuration.set_initial_max_streams_uni(MAXIMUM_INCOMING_UNIDIRECTIONAL_STREAMS);
+    configuration.set_disable_active_migration(true);
+    Ok(configuration)
+}
+
+/// Why a connection closed, for errors and logs.
+fn describe_close(connection: &quiche::Connection) -> String {
+    let describe = |error: &quiche::ConnectionError| {
+        let reason = String::from_utf8_lossy(&error.reason);
+        // A QUIC error code of 0x100 to 0x1ff is a TLS alert.
+        let code = match error.error_code.checked_sub(0x100) {
+            Some(alert @ 0..=0xff) if !error.is_app => format!("TLS alert {alert}"),
+            _ => format!("code {}", error.error_code),
+        };
+        if reason.is_empty() {
+            code
+        } else {
+            format!("{} ({code})", reason.escape_debug())
+        }
+    };
+    if let Some(error) = connection.peer_error() {
+        return format!("closed by the edge: {}", describe(error));
+    }
+    if connection.is_timed_out() {
+        return "idle timeout".into();
+    }
+    match connection.local_error() {
+        Some(error) if !error.is_app => format!("closed by libcfd: {}", describe(error)),
+        _ => "connection closed".into(),
+    }
+}
+
+/// Finished streams to remember: more than can end within the round trip or
+/// two their last data takes to arrive.
+const FINISHED_STREAMS: usize = 1024;
+/// How long closing waits for the data of finished streams to arrive.
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
+const DELIVERY_CHECK_INTERVAL: Duration = Duration::from_millis(5);
 const WRITER_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// Packets the driver takes from quiche per lock of the connection.
 const SEND_BATCH: usize = 16;
@@ -253,6 +335,21 @@ const RECEIVE_BATCH: usize = 16;
 /// maximum libcfd advertises; a datagram over this size would be cut short,
 /// fail decryption and be dropped by quiche.
 const RECEIVE_SLOT: usize = 4096;
+
+/// Sends the packets of the given lengths, one per slot of `buffer`.
+async fn send_packets(socket: &UdpSocket, buffer: &[u8], lengths: &[usize]) {
+    for (slot, &length) in buffer.chunks(PACKET_SIZE).zip(lengths) {
+        // Migration is disabled. macOS rejects send_to on connected sockets.
+        // An awaited send, not try_send: its cooperative-scheduling check lets
+        // stream tasks on this worker run between packets. Without it,
+        // downloads at a 20 ms round trip were 40% slower.
+        if let Err(error) = socket.send(&slot[..length]).await {
+            // The error is about this packet (too big for the interface) or an
+            // earlier one (refused), so the rest can still go out.
+            tracing::debug!(?error, "udp send error");
+        }
+    }
+}
 
 pub(crate) async fn drive(
     socket: Arc<UdpSocket>,
@@ -282,7 +379,7 @@ pub(crate) async fn drive(
             }
             last_keepalive = std::time::Instant::now();
         }
-        'send: loop {
+        loop {
             // Take a batch of packets under one lock, then send them without it.
             let mut batch = 0;
             {
@@ -302,17 +399,7 @@ pub(crate) async fn drive(
                     }
                 }
             }
-            for (index, &written) in lengths[..batch].iter().enumerate() {
-                let packet = &send_buffer[index * PACKET_SIZE..index * PACKET_SIZE + written];
-                // Migration is disabled. macOS rejects send_to on connected sockets.
-                // An awaited send, not try_send: its cooperative-scheduling
-                // check lets stream tasks on this worker run between packets.
-                // Without it, downloads at a 20 ms round trip were 40% slower.
-                if let Err(error) = socket.send(packet).await {
-                    tracing::debug!(?error, "udp send error");
-                    break 'send;
-                }
-            }
+            send_packets(&socket, &send_buffer, &lengths[..batch]).await;
             if batch < SEND_BATCH {
                 break;
             }
@@ -336,7 +423,7 @@ pub(crate) async fn drive(
             _ = &mut notified => {}
             result = socket.readable() => {
                 if let Err(error) = result {
-                    let (wake_read, wake_write) = {
+                    let (wake_read, wake_write, wake_stop) = {
                         let mut guard = inner.lock().unwrap();
                         guard.closed = true;
                         guard
@@ -353,12 +440,17 @@ pub(crate) async fn drive(
                                 .drain()
                                 .map(|(_, waker)| waker)
                                 .collect::<Vec<_>>(),
+                            guard
+                                .stop_wakers
+                                .drain()
+                                .map(|(_, waker)| waker)
+                                .collect::<Vec<_>>(),
                         )
                     };
                     for waker in wake_read {
                         waker.wake();
                     }
-                    for waker in wake_write {
+                    for waker in wake_write.into_iter().chain(wake_stop) {
                         waker.wake();
                     }
                     let _ = sequence_tx.send(sequence.wrapping_add(1));
@@ -434,6 +526,15 @@ pub(crate) async fn drive(
             for identifier in guard.connection.writable() {
                 if let Some(waker) = guard.write_wakers.remove(&identifier) {
                     wake_write.push(waker);
+                } else if guard.stop_wakers.contains_key(&identifier) {
+                    if guard.connection.stream_capacity(identifier).is_err() {
+                        wake_write.extend(guard.stop_wakers.remove(&identifier));
+                    }
+                } else if !guard.accepted.contains(&identifier) {
+                    // quiche keeps a stream the edge stopped until the stop
+                    // is reported. No handle is left to write to this one, so
+                    // read the stop here and let quiche release the stream.
+                    let _ = guard.connection.stream_capacity(identifier);
                 }
             }
             // quiche's writable() can miss writers blocked on connection-level flow
@@ -444,26 +545,18 @@ pub(crate) async fn drive(
                 wake_write.extend(guard.write_wakers.drain().map(|(_, waker)| waker));
                 last_writer_retry = std::time::Instant::now();
             }
-            // The local stop signal must not skip quiche's close-frame flush and draining.
-            let closed = guard.connection.is_closed();
+            // The local stop signal must not skip quiche's close-frame flush and
+            // draining. Once the edge has closed the connection there is
+            // nothing left to send, so do not wait out quiche's draining period
+            // (three probe timeouts) before ending requests and reconnecting.
+            let closed = guard.connection.is_closed() || guard.connection.peer_error().is_some();
             if closed {
                 guard.closed = true;
                 guard.timed_out = guard.connection.is_timed_out();
-                guard.close_reason = Some(
-                    guard
-                        .connection
-                        .peer_error()
-                        .map(|error| format!("{error:?}"))
-                        .unwrap_or_else(|| {
-                            if guard.timed_out {
-                                "idle timeout".into()
-                            } else {
-                                "connection closed".into()
-                            }
-                        }),
-                );
+                guard.close_reason = Some(describe_close(&guard.connection));
                 wake_read.extend(guard.read_wakers.drain().map(|(_, waker)| waker));
                 wake_write.extend(guard.write_wakers.drain().map(|(_, waker)| waker));
+                wake_write.extend(guard.stop_wakers.drain().map(|(_, waker)| waker));
             }
             closed
         };

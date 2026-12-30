@@ -6,6 +6,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use http::header::HeaderName;
 use rustls_pki_types::ServerName;
@@ -21,7 +22,7 @@ const MAXIMUM_RESPONSE_BYTES: usize = 1024 * 1024;
 pub(crate) async fn post_empty(
     url: &str,
     headers: &[(HeaderName, String)],
-    timeout: std::time::Duration,
+    timeout: Duration,
     configure_socket: Option<&ConfigureSocket>,
 ) -> Result<(u16, Vec<u8>)> {
     let uri = http::Uri::try_from(url)
@@ -35,17 +36,12 @@ pub(crate) async fn post_empty(
     let host = uri
         .host()
         .ok_or_else(|| Error::quick_tunnel_response("missing host"))?;
+    // An IPv6 literal is bracketed in a URL but not as an address.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
     let port = uri.port_u16().unwrap_or(443);
-    let path = if uri.path().is_empty() {
-        "/"
-    } else {
-        uri.path()
-    };
-    let query = uri
-        .query()
-        .map(|query| format!("?{query}"))
-        .unwrap_or_default();
-
     let server_name = ServerName::try_from(host.to_string())
         .map_err(|error| Error::quick_tunnel_response(format!("invalid host: {error}")))?;
 
@@ -54,15 +50,10 @@ pub(crate) async fn post_empty(
         .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(configuration));
 
-    let mut request = format!(
-        "POST {path}{query} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n"
-    );
-    for (name, value) in headers {
-        request.push_str(&format!("{name}: {value}\r\n"));
-    }
-    request.push_str("\r\n");
+    let request = request_head(&uri, headers);
 
-    let response = tokio::time::timeout(timeout, async {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let response = tokio::time::timeout_at(deadline, async {
         let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
             .await
             .map_err(Error::quick_tunnel_request)?
@@ -73,9 +64,12 @@ pub(crate) async fn post_empty(
             )));
         }
 
-        let tcp = connect_any(&addresses, configure_socket)
-            .await
-            .map_err(Error::quick_tunnel_request)?;
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let tcp = connect_any(&addresses, left, |address| {
+            socket::connect_tcp(address, SocketPurpose::QuickTunnelApi, configure_socket)
+        })
+        .await
+        .map_err(Error::quick_tunnel_request)?;
 
         let mut stream = connector
             .connect(server_name, tcp)
@@ -101,6 +95,32 @@ pub(crate) async fn post_empty(
     parse_http_response(&response.bytes, response.unclean_close)
 }
 
+/// Builds the head of the bodyless POST request.
+fn request_head(uri: &http::Uri, headers: &[(HeaderName, String)]) -> String {
+    let path = if uri.path().is_empty() {
+        "/"
+    } else {
+        uri.path()
+    };
+    let query = uri
+        .query()
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    let host = uri.host().unwrap_or_default();
+    let host = match uri.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let mut request = format!(
+        "POST {path}{query} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n"
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request
+}
+
 /// The raw bytes of a response and whether the connection ended without a
 /// TLS `close_notify`.
 struct RawResponse {
@@ -110,15 +130,23 @@ struct RawResponse {
 
 /// Connects to the first address that accepts, in resolver order, as Go's
 /// dialer does. A host with an IPv6 address but no IPv6 route still reaches
-/// the API over IPv4.
-async fn connect_any(
+/// the API over IPv4. Each address gets an even share of the time left, so
+/// one that never answers leaves time for the next.
+async fn connect_any<T, C: Future<Output = io::Result<T>>>(
     addresses: &[SocketAddr],
-    configure_socket: Option<&ConfigureSocket>,
-) -> io::Result<tokio::net::TcpStream> {
+    timeout: Duration,
+    connect: impl Fn(SocketAddr) -> C,
+) -> io::Result<T> {
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut last_error = None;
-    for &address in addresses {
-        match socket::connect_tcp(address, SocketPurpose::QuickTunnelApi, configure_socket).await {
-            Ok(tcp) => return Ok(tcp),
+    for (index, &address) in addresses.iter().enumerate() {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let untried = u32::try_from(addresses.len() - index).unwrap_or(u32::MAX);
+        let result = tokio::time::timeout(left / untried, connect(address))
+            .await
+            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+        match result {
+            Ok(connected) => return Ok(connected),
             Err(error) => {
                 tracing::debug!(%address, "quick tunnel API connect failed: {error}");
                 last_error = Some(error);
@@ -292,8 +320,9 @@ fn find_crlf(bytes: &[u8]) -> Option<usize> {
 mod tests {
     use std::pin::Pin;
     use std::task::{Context, Poll};
+    use std::time::Duration;
 
-    use super::{connect_any, parse_http_response, post_empty, read_response};
+    use super::{connect_any, parse_http_response, post_empty, read_response, request_head};
     use crate::error::Error;
     use crate::tunnel::Error as TunnelError;
 
@@ -311,7 +340,7 @@ mod tests {
         let error = post_empty(
             &format!("https://{address}/tunnel"),
             &[],
-            std::time::Duration::from_millis(200),
+            Duration::from_millis(200),
             None,
         )
         .await
@@ -323,6 +352,35 @@ mod tests {
             }
             other => panic!("expected a timed-out request, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn request_host_header_names_a_non_default_port() {
+        let head = |url: &str| request_head(&url.parse().unwrap(), &[]);
+        assert!(
+            head("https://api.example.com:8443/tunnel")
+                .starts_with("POST /tunnel HTTP/1.1\r\nHost: api.example.com:8443\r\n")
+        );
+        assert!(
+            head("https://api.example.com/tunnel")
+                .starts_with("POST /tunnel HTTP/1.1\r\nHost: api.example.com\r\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv6_literal_service_url_is_connected_to() {
+        // Nothing listens on the port, so the request must fail to connect.
+        let error = post_empty("https://[::1]:1/tunnel", &[], Duration::from_secs(5), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::Tunnel(TunnelError::QuickTunnelRequest(ref error))
+                    if error.kind() != std::io::ErrorKind::InvalidInput
+            ),
+            "{error:?}"
+        );
     }
 
     /// Yields `data`, then fails the way rustls does when the peer closes
@@ -389,6 +447,26 @@ mod tests {
         assert_unclean_close_is_unexpected_eof(b"HTTP/1.1 200 OK\r\nContent-Le").await;
     }
 
+    /// As on a network whose IPv6 route silently drops packets.
+    #[tokio::test]
+    async fn an_address_that_never_answers_leaves_time_for_the_next() {
+        let silent = "[2001:db8::1]:443".parse().unwrap();
+        let answering = "192.0.2.1:443".parse().unwrap();
+        let connect = |address| async move {
+            if address == silent {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(address)
+        };
+        let addresses = [silent, answering];
+        let connected = connect_any(&addresses, Duration::from_millis(200), connect);
+        let connected = tokio::time::timeout(Duration::from_secs(5), connected)
+            .await
+            .expect("the silent address used up all the time");
+        assert_eq!(connected.unwrap(), answering);
+    }
+
     #[tokio::test]
     async fn connect_falls_back_to_the_next_resolved_address() {
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -397,9 +475,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let reachable = listener.local_addr().unwrap();
 
-        let stream = connect_any(&[unreachable, reachable], None)
-            .await
-            .expect("the second address accepts");
+        let stream = connect_any(
+            &[unreachable, reachable],
+            Duration::from_secs(10),
+            tokio::net::TcpStream::connect,
+        )
+        .await
+        .expect("the second address accepts");
 
         assert_eq!(stream.peer_addr().unwrap(), reachable);
     }
