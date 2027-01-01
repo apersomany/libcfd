@@ -143,7 +143,7 @@ impl MockScript {
     }
 }
 
-fn build_bootstrap_return(answer_id: u32) -> Vec<u8> {
+pub fn build_bootstrap_return(answer_id: u32) -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
     let mut capability_table: capnp::private::layout::CapTable = Vec::new();
     let mut root = message.init_root::<rpc_capnp::message::Builder>();
@@ -162,7 +162,7 @@ fn build_bootstrap_return(answer_id: u32) -> Vec<u8> {
     capnp::serialize::write_message_to_words(&message)
 }
 
-fn build_register_return(answer_id: u32) -> Vec<u8> {
+pub fn build_register_return(answer_id: u32) -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
     let root = message.init_root::<rpc_capnp::message::Builder>();
     let mut return_message = root.init_return();
@@ -186,7 +186,7 @@ fn build_register_return(answer_id: u32) -> Vec<u8> {
     capnp::serialize::write_message_to_words(&message)
 }
 
-fn build_register_error_return(
+pub fn build_register_error_return(
     answer_id: u32,
     cause: &str,
     retry_after: i64,
@@ -212,7 +212,37 @@ fn build_register_error_return(
     capnp::serialize::write_message_to_words(&message)
 }
 
-fn build_empty_return(answer_id: u32) -> Vec<u8> {
+/// Tells the caller that a promised capability is now the sender's `capability`.
+pub fn build_resolve(promise_id: u32, capability: u32) -> Vec<u8> {
+    let mut message = capnp::message::Builder::new_default();
+    let root = message.init_root::<rpc_capnp::message::Builder>();
+    let mut resolve = root.init_resolve();
+    resolve.set_promise_id(promise_id);
+    resolve.init_cap().set_sender_hosted(capability);
+    capnp::serialize::write_message_to_words(&message)
+}
+
+/// Answers each call or bootstrap with the next of `replies`, then closes the
+/// stream at once.
+pub async fn serve_replies<S: libcfd_rpc::AsyncStream + Unpin>(
+    mut stream: S,
+    replies: impl IntoIterator<Item = Vec<u8>>,
+) {
+    for reply in replies {
+        loop {
+            let reader = libcfd_rpc::io::read_message(&mut stream).await.unwrap();
+            let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
+            if !matches!(root.which().unwrap(), rpc_capnp::message::Finish(_)) {
+                break;
+            }
+        }
+        libcfd_rpc::io::write_raw(&mut stream, &reply)
+            .await
+            .unwrap();
+    }
+}
+
+pub fn build_empty_return(answer_id: u32) -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
     let root = message.init_root::<rpc_capnp::message::Builder>();
     let mut return_message = root.init_return();
@@ -223,7 +253,7 @@ fn build_empty_return(answer_id: u32) -> Vec<u8> {
     capnp::serialize::write_message_to_words(&message)
 }
 
-fn build_exception_return(answer_id: u32, reason: &str) -> Vec<u8> {
+pub fn build_exception_return(answer_id: u32, reason: &str) -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
     let root = message.init_root::<rpc_capnp::message::Builder>();
     let mut return_message = root.init_return();

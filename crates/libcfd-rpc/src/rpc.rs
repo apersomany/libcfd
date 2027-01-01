@@ -59,27 +59,27 @@ impl<S: AsyncStream + Unpin> RpcClient<S> {
         tracing::trace!(question, "sending bootstrap");
         let bytes = build_bootstrap(question);
         crate::io::write_raw(&mut self.stream, &bytes).await?;
-        let reader = read_message(&mut self.stream).await?;
+        let reader = self.read_answer(question).await?;
         let outcome = decode_bootstrap(&reader, question)?;
         drop(reader);
         match outcome {
             BootstrapOutcome::Capability => {
                 self.has_bootstrap = true;
-                self.send_finish(question, false).await?;
+                self.send_finish(question, false).await;
                 Ok(0)
             }
             BootstrapOutcome::Exception(reason) => {
-                self.send_finish(question, true).await?;
+                self.send_finish(question, true).await;
                 Err(RpcError::RemoteCall(reason))
             }
             BootstrapOutcome::NoCapability => {
-                self.send_finish(question, true).await?;
+                self.send_finish(question, true).await;
                 Err(RpcError::Protocol(
                     "bootstrap return carried no capability".into(),
                 ))
             }
             BootstrapOutcome::UnexpectedKind => {
-                self.send_finish(question, true).await?;
+                self.send_finish(question, true).await;
                 Err(RpcError::Protocol(
                     "bootstrap got unexpected return kind".into(),
                 ))
@@ -156,35 +156,59 @@ impl<S: AsyncStream + Unpin> RpcClient<S> {
             fill_parameters,
         )?;
         crate::io::write_raw(&mut self.stream, &bytes).await?;
-        let reader = read_message(&mut self.stream).await?;
+        let reader = self.read_answer(question).await?;
         let outcome = decode_call(&reader, question, decode)?;
         drop(reader);
         match outcome {
             CallOutcome::Value(value) => {
-                self.send_finish(question, false).await?;
+                self.send_finish(question, false).await;
                 Ok(value)
             }
             CallOutcome::Exception(reason) => {
-                self.send_finish(question, true).await?;
+                self.send_finish(question, true).await;
                 Err(RpcError::RemoteCall(reason))
             }
             CallOutcome::UnexpectedKind => {
-                self.send_finish(question, true).await?;
+                self.send_finish(question, true).await;
                 Err(RpcError::Protocol("call got unexpected return kind".into()))
             }
+        }
+    }
+
+    /// Reads the peer's next message that matters to `question`.
+    ///
+    /// Skips late answers to earlier calls, whose futures were dropped, and
+    /// the `resolve` that follows a promised bootstrap capability, which can
+    /// be called all the same.
+    async fn read_answer(
+        &mut self,
+        question: u32,
+    ) -> Result<capnp::message::Reader<capnp::serialize::OwnedSegments>> {
+        loop {
+            let reader = read_message(&mut self.stream).await?;
+            let root = reader.get_root::<rpc_capnp::message::Reader>()?;
+            let skip = match root.which()? {
+                rpc_capnp::message::Return(answer) => answer?.get_answer_id() < question,
+                rpc_capnp::message::Resolve(_) => true,
+                _ => false,
+            };
+            if !skip {
+                return Ok(reader);
+            }
+            tracing::debug!(question, "skipping a message for an earlier question");
         }
     }
 
     /// Sends `Message::finish` for a resolved or failed question.
     ///
     /// Matches capnp-go by setting `releaseResultCaps` when the return was an exception.
-    async fn send_finish(
-        &mut self,
-        question: u32,
-        release_result_capabilities: bool,
-    ) -> Result<()> {
+    /// A peer that closes the stream right after its answer does not make the
+    /// answer invalid, so a failure is only logged.
+    async fn send_finish(&mut self, question: u32, release_result_capabilities: bool) {
         let bytes = build_finish(question, release_result_capabilities);
-        crate::io::write_raw(&mut self.stream, &bytes).await
+        if let Err(error) = crate::io::write_raw(&mut self.stream, &bytes).await {
+            tracing::debug!(question, "unable to finish a question: {error}");
+        }
     }
 
     /// Releases the bootstrapped capability and returns the underlying

@@ -19,5 +19,5 @@ tracing = "0.1"
 capnpc = "0.27"
 
 [dev-dependencies]
-tokio = { version = "1.53", features = ["macros", "rt", "io-util"] }
+tokio = { version = "1.53", features = ["macros", "rt", "time", "io-util"] }
 tokio-util = { version = "0.7", features = ["compat"] }

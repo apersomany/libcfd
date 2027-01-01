@@ -12,8 +12,10 @@ use libcfd_rpc::{RpcClient, RpcError};
 
 mod common;
 use common::{
-    BootstrapReply, CallReply, CompatDuplex, MockObservation, MockScript, Received, duplex_streams,
-    serve_mock,
+    BootstrapReply, CallReply, CompatDuplex, MockObservation, MockScript, Received,
+    build_bootstrap_return, build_empty_return, build_exception_return,
+    build_register_error_return, build_register_return, build_resolve, duplex_streams, serve_mock,
+    serve_replies,
 };
 
 fn authentication() -> TunnelAuthentication {
@@ -292,6 +294,72 @@ async fn tunnel_client_into_inner_skips_release() {
         observation.received,
         vec![Received::Bootstrap, Received::Finish { question_id: 0 }]
     );
+}
+
+/// A peer that closes the stream right after its answer takes no `finish`.
+/// Its answer counts all the same: whether to retry depends on it.
+#[tokio::test]
+async fn an_answer_outlives_a_stream_closed_right_after_it() {
+    let (client_stream, server_stream) = duplex_streams();
+    let rejection = build_register_error_return(1, "Unauthorized: Tunnel not found", 0, false);
+    let server = serve_replies(server_stream, [build_bootstrap_return(0), rejection]);
+    let client = async {
+        let mut client = TunnelClient::new(RpcClient::new(client_stream));
+        client.bootstrap().await.unwrap();
+        client
+            .register_connection(authentication(), &[0u8; 16], 0, &options())
+            .await
+    };
+    let (response, ()) = tokio::join!(client, server);
+    assert!(
+        matches!(&response, Ok(ConnectionResponse::Error(error)) if !error.should_retry),
+        "{response:?}"
+    );
+
+    let (client_stream, server_stream) = duplex_streams();
+    let server = serve_replies(server_stream, [build_exception_return(0, "shutting down")]);
+    let client = async { RpcClient::new(client_stream).bootstrap().await };
+    let (response, ()) = tokio::join!(client, server);
+    assert!(
+        matches!(&response, Err(RpcError::RemoteCall(reason)) if reason == "shutting down"),
+        "{response:?}"
+    );
+}
+
+/// The answer to a call whose future was dropped, as by a timeout, comes
+/// before the answer to the next one.
+#[tokio::test]
+async fn a_late_answer_to_an_abandoned_call_is_skipped() {
+    let (client_stream, server_stream) = duplex_streams();
+    let both = [build_empty_return(1), build_empty_return(2)].concat();
+    let server = serve_replies(server_stream, [build_bootstrap_return(0), Vec::new(), both]);
+    let client = async {
+        let mut client = TunnelClient::new(RpcClient::new(client_stream));
+        client.bootstrap().await.unwrap();
+        let push = client.update_local_configuration(b"{}");
+        let timeout = std::time::Duration::from_millis(50);
+        tokio::time::timeout(timeout, push).await.unwrap_err();
+        client.unregister_connection().await
+    };
+    let (response, ()) = tokio::join!(client, server);
+    response.unwrap();
+}
+
+/// A bootstrap capability may be a promise, which the peer resolves later.
+#[tokio::test]
+async fn a_promised_bootstrap_capability_may_be_resolved() {
+    let (client_stream, server_stream) = duplex_streams();
+    let answer = [build_resolve(0, 1), build_register_return(1)].concat();
+    let server = serve_replies(server_stream, [build_bootstrap_return(0), answer]);
+    let client = async {
+        let mut client = TunnelClient::new(RpcClient::new(client_stream));
+        client.bootstrap().await.unwrap();
+        client
+            .register_connection(authentication(), &[0u8; 16], 0, &options())
+            .await
+    };
+    let (response, ()) = tokio::join!(client, server);
+    assert!(matches!(response, Ok(ConnectionResponse::Details(_))));
 }
 
 #[test]
