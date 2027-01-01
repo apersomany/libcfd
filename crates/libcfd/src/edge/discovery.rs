@@ -127,6 +127,21 @@ async fn srv_lookup(
     Ok(Vec::new())
 }
 
+/// The DNS server at an IP address. A link-local address, by which many IPv6
+/// routers announce themselves, names its interface: `fe80::1%eth0`.
+fn parse_resolver(text: &str) -> Option<SocketAddr> {
+    if let Ok(ip) = text.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, 53));
+    }
+    let (ip, _interface) = text.split_once('%')?;
+    ip.parse::<std::net::Ipv6Addr>().ok()?;
+    // The system turns the name into a number. It is an address already, so
+    // nothing is looked up in DNS.
+    std::net::ToSocketAddrs::to_socket_addrs(&(text, 53))
+        .ok()?
+        .next()
+}
+
 fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
     let mut addresses = Vec::new();
     for line in contents.lines() {
@@ -141,9 +156,7 @@ fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
                 })
                 .next()
                 .unwrap_or("");
-            if let Ok(ip) = host.parse::<IpAddr>() {
-                addresses.push(SocketAddr::new(ip, 53));
-            }
+            addresses.extend(parse_resolver(host));
         }
     }
     addresses
@@ -156,10 +169,10 @@ fn parse_scutil_dns(contents: &str) -> Vec<SocketAddr> {
         let line = line.trim();
         if line.starts_with("nameserver[")
             && let Some((_, address_text)) = line.split_once(':')
-            && let Ok(ip) = address_text.trim().parse::<IpAddr>()
-            && !addresses.contains(&SocketAddr::new(ip, 53))
+            && let Some(address) = parse_resolver(address_text.trim())
+            && !addresses.contains(&address)
         {
-            addresses.push(SocketAddr::new(ip, 53));
+            addresses.push(address);
         }
     }
     addresses
@@ -169,7 +182,8 @@ fn parse_scutil_dns(contents: &str) -> Vec<SocketAddr> {
 fn parse_netsh_dns(contents: &str) -> Vec<SocketAddr> {
     let mut addresses = Vec::new();
     for token in contents.split_whitespace() {
-        if let Ok(ip) = token.parse::<IpAddr>() {
+        if let Some(address) = parse_resolver(token) {
+            let ip = address.ip();
             if ip.is_unspecified() {
                 continue;
             }
@@ -179,7 +193,6 @@ fn parse_netsh_dns(contents: &str) -> Vec<SocketAddr> {
             {
                 continue;
             }
-            let address = SocketAddr::new(ip, 53);
             if !addresses.contains(&address) {
                 addresses.push(address);
             }
@@ -284,13 +297,11 @@ async fn query_srv(
     tokio::time::timeout(Duration::from_secs(5), async {
         for _ in 0..=MAXIMUM_IGNORED_DNS_REPLIES {
             let bytes_received = socket.recv(&mut buffer).await?;
-            if bytes_received == 0 {
-                return Ok(Vec::new());
-            }
             let response = &buffer[..bytes_received];
-            // A reply with another ID answers some other query, such as a late
-            // reply to an earlier one, so keep waiting for this query's reply.
-            if response.len() >= 2 && u16::from_be_bytes([response[0], response[1]]) != identifier {
+            // A reply with another ID, or too short to have one, answers some
+            // other query, such as a late reply to an earlier one, so keep
+            // waiting for this query's reply.
+            if !response.starts_with(&identifier.to_be_bytes()) {
                 tracing::debug!(%resolver, "ignoring dns reply with another id");
                 continue;
             }
@@ -662,6 +673,19 @@ mod tests {
         );
     }
 
+    /// An IPv6 router often announces itself by its link-local address.
+    #[test]
+    fn link_local_resolvers_keep_their_interface() {
+        let scope = |addresses: Vec<SocketAddr>| match addresses[..] {
+            [SocketAddr::V6(address)] => address.scope_id(),
+            _ => panic!("{addresses:?}"),
+        };
+        assert_eq!(scope(parse_resolv_conf("nameserver fe80::1%7\n")), 7);
+        assert_eq!(scope(parse_scutil_dns("nameserver[0] : fe80::1%7\n")), 7);
+        assert_eq!(scope(parse_netsh_dns("  fe80::1%7\n")), 7);
+        assert!(parse_resolv_conf("nameserver dns.example%7\n").is_empty());
+    }
+
     #[tokio::test]
     async fn srv_query_skips_a_stale_reply_and_waits_for_its_own() {
         let resolver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -676,7 +700,10 @@ mod tests {
                 "stale.example.com",
                 7844,
             );
-            resolver.send_to(&stale, client).await.unwrap();
+            // An empty datagram is no answer either.
+            for reply in [&stale[..], &[], &[1]] {
+                resolver.send_to(reply, client).await.unwrap();
+            }
             let answer = build_srv_response_packet(identifier, true, "region.example.com", 7844);
             resolver.send_to(&answer, client).await.unwrap();
         });
