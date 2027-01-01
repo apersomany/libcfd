@@ -34,4 +34,7 @@ pub enum Error {
     /// An underlying I/O operation failed.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    /// An edge worker task panicked.
+    #[error("edge worker task panicked: {0}")]
+    WorkerPanic(String),
 }

@@ -36,6 +36,7 @@ const DEFAULT_FEATURES: &[&str] = &[
 pub(crate) struct RegistrationOptions {
     pub features: Vec<String>,
     pub number_previous_attempts: u8,
+    pub conn_index: u8,
     pub origin_local_ip: Vec<u8>,
 }
 
@@ -47,6 +48,7 @@ impl Default for RegistrationOptions {
                 .map(|feature| (*feature).to_string())
                 .collect(),
             number_previous_attempts: 0,
+            conn_index: 0,
             origin_local_ip: Vec::new(),
         }
     }
@@ -122,9 +124,14 @@ pub(crate) async fn register_on_stream<S: AsyncStream + Unpin>(
         account_tag: tunnel.account_tag().to_string(),
         tunnel_secret: tunnel.tunnel_secret().to_vec(),
     };
-    let options = build_connection_options(options);
+    let conn_options = build_connection_options(options);
     let response = client
-        .register_connection(authentication, &tunnel_identifier, 0, &options)
+        .register_connection(
+            authentication,
+            &tunnel_identifier,
+            options.conn_index,
+            &conn_options,
+        )
         .await?;
 
     let details = match response {
@@ -138,7 +145,8 @@ pub(crate) async fn register_on_stream<S: AsyncStream + Unpin>(
         }
     };
 
-    if !details.tunnel_is_remotely_managed
+    if options.conn_index == 0
+        && !details.tunnel_is_remotely_managed
         && let Err(error) = client.update_local_configuration(configuration_json).await
     {
         tracing::debug!("unable to push local configuration: {error}");
@@ -240,5 +248,181 @@ mod tests {
         let client = TunnelClient::new(libcfd_rpc::RpcClient::new(stream));
         unregister(client, Duration::from_secs(1)).await.unwrap();
         assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[cfg(feature = "named-tunnel")]
+    #[tokio::test]
+    async fn register_on_stream_passes_conn_index_and_gates_local_configuration() {
+        use capnp::traits::ImbueMut;
+        use libcfd_rpc::{rpc_capnp, tunnelrpc_capnp};
+        use tokio_util::compat::TokioAsyncReadCompatExt as _;
+
+        fn build_bootstrap_return(answer_id: u32) -> Vec<u8> {
+            let mut message = capnp::message::Builder::new_default();
+            let mut capability_table: capnp::private::layout::CapTable = Vec::new();
+            let mut root = message.init_root::<rpc_capnp::message::Builder>();
+            root.imbue_mut(&mut capability_table);
+            let mut ret = root.init_return();
+            ret.set_answer_id(answer_id);
+            ret.set_release_param_caps(false);
+            let mut results = ret.init_results();
+            let mut content = results.reborrow().init_content();
+            content.set_as_capability(Box::new(DummyCap));
+            let mut cap_table = results.init_cap_table(1);
+            cap_table.reborrow().get(0).set_sender_hosted(0);
+            capnp::serialize::write_message_to_words(&message)
+        }
+
+        #[derive(Clone)]
+        struct DummyCap;
+        impl capnp::private::capability::ClientHook for DummyCap {
+            fn add_ref(&self) -> Box<dyn capnp::private::capability::ClientHook> {
+                Box::new(DummyCap)
+            }
+            fn new_call(
+                &self,
+                _: u64,
+                _: u16,
+                _: Option<capnp::MessageSize>,
+            ) -> capnp::capability::Request<capnp::any_pointer::Owned, capnp::any_pointer::Owned>
+            {
+                unimplemented!()
+            }
+            fn call(
+                &self,
+                _: u64,
+                _: u16,
+                _: Box<dyn capnp::private::capability::ParamsHook>,
+                _: Box<dyn capnp::private::capability::ResultsHook>,
+            ) -> capnp::capability::Promise<(), capnp::Error> {
+                unimplemented!()
+            }
+            fn get_brand(&self) -> usize {
+                0
+            }
+            fn get_ptr(&self) -> usize {
+                0
+            }
+            fn get_resolved(&self) -> Option<Box<dyn capnp::private::capability::ClientHook>> {
+                None
+            }
+            fn when_more_resolved(
+                &self,
+            ) -> Option<
+                capnp::capability::Promise<
+                    Box<dyn capnp::private::capability::ClientHook>,
+                    capnp::Error,
+                >,
+            > {
+                None
+            }
+            fn when_resolved(&self) -> capnp::capability::Promise<(), capnp::Error> {
+                capnp::capability::Promise::ok(())
+            }
+        }
+
+        fn build_register_ok_return(answer_id: u32) -> Vec<u8> {
+            let mut message = capnp::message::Builder::new_default();
+            let root = message.init_root::<rpc_capnp::message::Builder>();
+            let mut ret = root.init_return();
+            ret.set_answer_id(answer_id);
+            ret.set_release_param_caps(false);
+            let mut results = ret.init_results();
+            let mut reg = results
+                .reborrow()
+                .init_content()
+                .init_as::<tunnelrpc_capnp::registration_server::register_connection_results::Builder>();
+            let mut details = reg
+                .reborrow()
+                .init_result()
+                .init_result()
+                .init_connection_details();
+            details.set_uuid(&[1u8; 16]);
+            details.set_location_name("lhr");
+            details.set_tunnel_is_remotely_managed(false);
+            results.reborrow().init_cap_table(0);
+            capnp::serialize::write_message_to_words(&message)
+        }
+
+        fn build_empty_return(answer_id: u32) -> Vec<u8> {
+            let mut message = capnp::message::Builder::new_default();
+            let root = message.init_root::<rpc_capnp::message::Builder>();
+            let mut ret = root.init_return();
+            ret.set_answer_id(answer_id);
+            ret.set_release_param_caps(false);
+            ret.init_results().init_cap_table(0);
+            capnp::serialize::write_message_to_words(&message)
+        }
+
+        async fn run_case(conn_index: u8) -> (Option<u8>, bool) {
+            let (client_half, server_half) = tokio::io::duplex(65536);
+            let client_stream = client_half.compat();
+            let mut server_stream = server_half.compat();
+
+            let token_payload = serde_json::json!({
+                "a": "account-tag",
+                "t": "01020304-0506-0708-090a-0b0c0d0e0f10",
+                "s": "AQIDBAUGBwgJCgsMDQ4PEA=="
+            });
+            let encoded = base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                token_payload.to_string(),
+            );
+            let tunnel = Tunnel::Named(crate::NamedTunnel::from_token(&encoded).unwrap());
+
+            let server_task = tokio::spawn(async move {
+                let mut seen_conn_index = None;
+                let mut saw_update_local_config = false;
+                while let Ok(reader) = libcfd_rpc::io::read_message(&mut server_stream).await {
+                    let reply = {
+                        let root = reader.get_root::<rpc_capnp::message::Reader>().unwrap();
+                        match root.which().unwrap() {
+                            rpc_capnp::message::Bootstrap(bootstrap) => {
+                                let question_id = bootstrap.unwrap().get_question_id();
+                                Some(build_bootstrap_return(question_id))
+                            }
+                            rpc_capnp::message::Call(call) => {
+                                let call = call.unwrap();
+                                let question_id = call.get_question_id();
+                                let method_id = call.get_method_id();
+                                if method_id == 0 {
+                                    let params = call
+                                        .get_params()
+                                        .unwrap()
+                                        .get_content()
+                                        .get_as::<tunnelrpc_capnp::registration_server::register_connection_params::Reader>()
+                                        .unwrap();
+                                    seen_conn_index = Some(params.get_conn_index());
+                                    Some(build_register_ok_return(question_id))
+                                } else {
+                                    saw_update_local_config = true;
+                                    Some(build_empty_return(question_id))
+                                }
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(bytes) = reply {
+                        libcfd_rpc::io::write_raw(&mut server_stream, &bytes)
+                            .await
+                            .unwrap();
+                    }
+                }
+                (seen_conn_index, saw_update_local_config)
+            });
+
+            let options = RegistrationOptions {
+                conn_index,
+                ..Default::default()
+            };
+            let (_details, client) = register_on_stream(client_stream, &tunnel, &options, b"{}")
+                .await
+                .unwrap();
+            drop(client);
+            server_task.await.unwrap()
+        }
+
+        assert_eq!(run_case(0).await, (Some(0), true));
+        assert_eq!(run_case(2).await, (Some(2), false));
     }
 }

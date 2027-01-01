@@ -217,4 +217,39 @@ mod tests {
         );
         assert_eq!(seen[0].hostnames, vec!["new.example.com"]);
     }
+
+    #[tokio::test]
+    async fn shared_configuration_handler_deduplicates_and_orders_concurrent_pushes() {
+        let versions = Arc::new(Mutex::new(Vec::new()));
+        let handler = Arc::new(EdgeConfigurationHandler::new(Some(Arc::new({
+            let versions = versions.clone();
+            move |config| {
+                versions.lock().unwrap().push(config.version);
+            }
+        }))));
+
+        let payload =
+            br#"{"ingress":[{"hostname":"ha.example.com","service":"http://localhost:80"}]}"#;
+        let mut set = tokio::task::JoinSet::new();
+        for version in [1, 2, 2, 1, 3, 2, 3] {
+            let handler = handler.clone();
+            set.spawn(async move {
+                handler.update_configuration(version, payload);
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            joined.unwrap();
+        }
+
+        let seen = versions.lock().unwrap();
+        assert!(!seen.is_empty());
+        assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(*seen.last().unwrap(), 3);
+        assert_eq!(
+            handler
+                .update_configuration(3, payload)
+                .latest_applied_version,
+            3
+        );
+    }
 }

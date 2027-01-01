@@ -70,11 +70,30 @@ pub struct EdgeOptions {
     /// Called with each configuration pushed by the edge for a remotely
     /// managed tunnel (for example, the hostnames routed to it).
     pub on_remote_configuration: Option<Arc<dyn Fn(RemoteConfiguration) + Send + Sync>>,
-    /// Called when the connection has successfully registered with the edge.
+    /// Called when the tunnel transitions from `0` to `>= 1` active edge
+    /// connections.
+    ///
+    /// - With `ha_connections == 1`, this fires on initial registration and on
+    ///   every subsequent reconnect.
+    /// - With `ha_connections > 1`, this fires once when the first connection
+    ///   registers, stays silent while at least one connection remains active,
+    ///   and fires again only if all connections drop and the tunnel recovers.
     pub on_connected: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Adjusts each socket opened for edge discovery and edge connections
     /// before it binds or connects. See [`ConfigureSocket`].
     pub configure_socket: Option<ConfigureSocket>,
+    /// Number of concurrent high-availability edge connections (`conn_index`
+    /// `0..ha_connections`). Cloudflare marks tunnels with fewer than 4
+    /// connections as degraded; defaults to `1` for library compatibility.
+    ///
+    /// Values of `0` are clamped to `1`.
+    pub ha_connections: u8,
+}
+
+impl EdgeOptions {
+    pub(crate) fn effective_ha_connections(&self) -> u8 {
+        self.ha_connections.max(1)
+    }
 }
 
 impl std::fmt::Debug for EdgeOptions {
@@ -104,6 +123,7 @@ impl std::fmt::Debug for EdgeOptions {
                 "configure_socket",
                 &self.configure_socket.as_ref().map(|_| "<callback>"),
             )
+            .field("ha_connections", &self.ha_connections)
             .finish()
     }
 }
@@ -125,6 +145,7 @@ impl Default for EdgeOptions {
             on_remote_configuration: None,
             on_connected: None,
             configure_socket: None,
+            ha_connections: 1,
         }
     }
 }
@@ -217,5 +238,24 @@ mod tests {
     fn edge_options_default_backoff_matches_cloudflared() {
         assert_eq!(EdgeOptions::default().backoff, Duration::from_secs(1));
         assert_eq!(EdgeOptions::default().maximum_quic_failures, 5);
+    }
+
+    #[test]
+    fn ha_connections_defaults_to_one_and_zero_clamps_to_one() {
+        let defaults = EdgeOptions::default();
+        assert_eq!(defaults.ha_connections, 1);
+        assert_eq!(defaults.effective_ha_connections(), 1);
+
+        let zero = EdgeOptions {
+            ha_connections: 0,
+            ..EdgeOptions::default()
+        };
+        assert_eq!(zero.effective_ha_connections(), 1);
+
+        let four = EdgeOptions {
+            ha_connections: 4,
+            ..EdgeOptions::default()
+        };
+        assert_eq!(four.effective_ha_connections(), 4);
     }
 }
