@@ -28,7 +28,6 @@ pub enum Error {
     #[error("control stream error: {0}")]
     Control(#[from] libcfd_rpc::RpcError),
     /// The TLS configuration for the edge connection could not be built.
-    #[cfg(quic_any)]
     #[error("tls configuration failed: {0}")]
     Tls(String),
     /// An underlying I/O operation failed.

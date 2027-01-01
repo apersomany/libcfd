@@ -88,7 +88,7 @@ impl Error {
         Self::Edge(crate::edge::Error::Quic(message.into()))
     }
 
-    #[cfg(all(quic_any, quic_quiche))]
+    #[cfg(edge_connection)]
     pub(crate) fn tls(message: impl Into<String>) -> Self {
         Self::Edge(crate::edge::Error::Tls(message.into()))
     }
@@ -154,13 +154,13 @@ mod tests {
             )),
             Error::Edge(crate::edge::Error::DuplicateConnection("EDUPCONN".into())),
             Error::Edge(crate::edge::Error::Control(libcfd_rpc::RpcError::Eof)),
+            Error::Edge(crate::edge::Error::Tls("bad certificate".into())),
             Error::Edge(crate::edge::Error::Io(std::io::Error::other("io"))),
         ]);
         #[cfg(quic_any)]
-        errors.extend([
-            Error::Edge(crate::edge::Error::Quic("handshake failed".into())),
-            Error::Edge(crate::edge::Error::Tls("bad certificate".into())),
-        ]);
+        errors.push(Error::Edge(crate::edge::Error::Quic(
+            "handshake failed".into(),
+        )));
         #[cfg(h2_any)]
         errors.push(Error::Edge(crate::edge::Error::H2(
             "connection reset".into(),

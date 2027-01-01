@@ -86,6 +86,8 @@ mod perf_support;
 mod run;
 #[cfg(any(edge_connection, feature = "quick-tunnel"))]
 mod socket;
+#[cfg(any(feature = "quick-tunnel", h2_any, all(edge_connection, quic_quinn)))]
+mod tls;
 #[cfg(any_tunnel)]
 pub mod tunnel;
 

@@ -49,9 +49,8 @@ pub(crate) async fn post_empty(
     let server_name = ServerName::try_from(host.to_string())
         .map_err(|error| Error::quick_tunnel_response(format!("invalid host: {error}")))?;
 
-    let configuration = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store())
-        .with_no_client_auth();
+    let configuration = crate::tls::client_configuration(root_store())
+        .map_err(|error| Error::quick_tunnel_request(std::io::Error::other(error)))?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(configuration));
 
     let mut request = format!(
